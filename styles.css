@@ -62,10 +62,22 @@
 }
 
 .inkwell-suffixes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 14px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 8px 12px;
   margin-bottom: 8px;
+}
+
+.inkwell-suffixes .inkwell-check {
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.inkwell-suffixes .inkwell-check input {
+  flex: none;
+  margin: 0;
 }
 
 .inkwell-conflict-modal {
