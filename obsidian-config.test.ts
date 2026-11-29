@@ -6,6 +6,7 @@ import {
   obsidianConfigCategory,
   obsidianConfigEnabled,
   isConfigDirPath,
+  isInlineObsidianConfigPath,
 } from "./src/obsidian-config";
 
 test("classifies the built-in Obsidian setting files", () => {
@@ -18,13 +19,14 @@ test("classifies the built-in Obsidian setting files", () => {
   assert.equal(obsidianConfigCategory(".obsidian/bookmarks.json"), "other");
   assert.equal(obsidianConfigCategory(".obsidian/themes/Things/theme.css"), "themes");
   assert.equal(obsidianConfigCategory(".obsidian/snippets/wide.css"), "themes");
-  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/data.json"), "pluginData");
+  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/data.json"), "thirdPartyPlugins");
+  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/main.js"), "thirdPartyPlugins");
+  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/styles.css"), "thirdPartyPlugins");
 });
 
-test("rejects plugin code, caches, and the plugin's own login data", () => {
-  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/main.js"), null);
-  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/styles.css"), null);
-  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/manifest.json"), null);
+test("rejects caches and the plugin's own login data", () => {
+  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/manifest.json"), "thirdPartyPlugins");
+  assert.equal(obsidianConfigCategory(".obsidian/plugins/dataview/nested/asset.bin"), "thirdPartyPlugins");
   assert.equal(obsidianConfigCategory(".obsidian/plugins/inkwell/data.json"), null);
   assert.equal(obsidianConfigCategory(".obsidian/cache/app.json"), null);
   assert.equal(obsidianConfigCategory(".obsidian/sync.json"), null);
@@ -36,14 +38,15 @@ test("defaults keep safe, portable settings on and private or per-device files o
   assert.equal(DEFAULT_OBSIDIAN_CONFIG.pluginSwitches, true);
   assert.equal(DEFAULT_OBSIDIAN_CONFIG.themes, true);
   assert.equal(DEFAULT_OBSIDIAN_CONFIG.other, true);
-  assert.equal(DEFAULT_OBSIDIAN_CONFIG.pluginData, false);
+  assert.equal(DEFAULT_OBSIDIAN_CONFIG.thirdPartyPlugins, true);
   assert.equal(DEFAULT_OBSIDIAN_CONFIG.hotkeys, false);
   assert.equal(DEFAULT_OBSIDIAN_CONFIG.workspace, false);
 });
 
 test("enabled categories gate each path", () => {
-  const off = normalizeObsidianConfig({ pluginData: false, workspace: true });
+  const off = normalizeObsidianConfig({ thirdPartyPlugins: false, workspace: true });
   assert.equal(obsidianConfigEnabled(".obsidian/plugins/dataview/data.json", off), false);
+  assert.equal(obsidianConfigEnabled(".obsidian/plugins/dataview/main.js", off), false);
   assert.equal(obsidianConfigEnabled(".obsidian/workspace.json", off), true);
   assert.equal(obsidianConfigEnabled(".obsidian/app.json", off), true);
   assert.equal(obsidianConfigEnabled(".obsidian/app.json", undefined), false);
@@ -53,12 +56,12 @@ test("normalizes stored settings and ignores invalid values", () => {
   const settings = normalizeObsidianConfig({
     app: false,
     workspace: true,
-    pluginData: "yes",
+    thirdPartyPlugins: "yes",
     unknown: true,
   });
   assert.equal(settings.app, false);
   assert.equal(settings.workspace, true);
-  assert.equal(settings.pluginData, false);
+  assert.equal(settings.thirdPartyPlugins, true);
   assert.equal(settings.hotkeys, false);
   assert.equal("unknown" in settings, false);
 });
@@ -76,4 +79,11 @@ test("supports a custom config folder", () => {
   assert.equal(obsidianConfigCategory("my-config/app.json", "my-config"), "app");
   assert.equal(obsidianConfigEnabled("my-config/app.json", DEFAULT_OBSIDIAN_CONFIG, "my-config"), true);
   assert.equal(isConfigDirPath("my-config/snippets/a.css", "my-config"), true);
+});
+
+test("keeps small config inline but leaves third-party plugin code off the database", () => {
+  assert.equal(isInlineObsidianConfigPath(".obsidian/app.json"), true);
+  assert.equal(isInlineObsidianConfigPath(".obsidian/themes/a.css"), true);
+  assert.equal(isInlineObsidianConfigPath(".obsidian/plugins/dataview/main.js"), false);
+  assert.equal(isInlineObsidianConfigPath(".obsidian/plugins/dataview/data.json"), false);
 });

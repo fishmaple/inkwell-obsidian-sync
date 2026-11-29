@@ -18,7 +18,7 @@ import { askConflict, type ConflictChoice, type ConflictView } from "./conflict"
 import { excludedPath } from "./exclude";
 import { clampMaxFileBytes } from "./limits";
 import { suffixSelected } from "./file-kinds";
-import { obsidianConfigCategory, obsidianConfigEnabled, isConfigDirPath, isObsidianConfigPath, type ObsidianConfigSettings } from "./obsidian-config";
+import { obsidianConfigCategory, obsidianConfigEnabled, isConfigDirPath, isInlineObsidianConfigPath, isObsidianConfigPath, type ObsidianConfigSettings } from "./obsidian-config";
 import { t } from "./i18n";
 import { isDesktopApp, obsidianConfigDir, warnMissingObsidianConfig } from "./obsidian-dir";
 import type InkwellPlugin from "./main";
@@ -61,6 +61,7 @@ interface LocalFile {
   mtime: number;
   size: number;
   config: boolean;
+  inline: boolean;
   readBinary: () => Promise<ArrayBuffer>;
 }
 
@@ -81,6 +82,7 @@ async function collectLocalFiles(plugin: InkwellPlugin): Promise<LocalFile[]> {
       mtime: file.stat.mtime,
       size: file.stat.size,
       config: false,
+      inline: false,
       readBinary: () => vault.readBinary(file),
     }));
   const seenPaths = new Set(files.map((file) => file.path));
@@ -99,6 +101,7 @@ async function collectLocalFiles(plugin: InkwellPlugin): Promise<LocalFile[]> {
         mtime: stat.mtime,
         size: typeof stat.size === "number" ? stat.size : 0,
         config: true,
+        inline: isInlineObsidianConfigPath(path, configDir),
         readBinary: () => vault.adapter.readBinary(path),
       });
     } catch (error) {
@@ -127,7 +130,10 @@ async function collectLocalFiles(plugin: InkwellPlugin): Promise<LocalFile[]> {
   await walk(`${configDir}/snippets`);
   try {
     const plugins = await vault.adapter.list(`${configDir}/plugins`);
-    for (const folder of plugins.folders) await add(`${folder}/data.json`);
+    for (const folder of plugins.folders) {
+      if (folder.split("/").pop()?.toLowerCase() === "inkwell") continue;
+      await walk(folder);
+    }
   } catch {
     // No community plugins.
   }
@@ -322,7 +328,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
         base: cached ?? null,
         remote: remoteFile,
         renamed: pathDirty,
-        inline: file.config,
+        inline: file.inline,
       });
       continue;
     }
@@ -350,7 +356,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
               parentRev: remoteRev(remoteFile) || null,
               base: cached ?? null,
               remote: remoteFile,
-              inline: file.config,
+              inline: file.inline,
             });
           }
         } else {
@@ -732,7 +738,7 @@ async function putFile(
     mtime,
     encoding,
     parentRev,
-  }, history, isObsidianConfigPath(path));
+  }, history, isInlineObsidianConfigPath(path));
   if (history.historyKind === "delta" && result.historyKind !== "checkpoint" && result.flush?.due && result.rev > 0) {
     const tip = {
       rev: result.rev,
@@ -796,7 +802,7 @@ async function prepareUpload(
       sha256: sha256Hex(content),
       content,
       commit,
-      inline: input.inline ?? isObsidianConfigPath(input.path),
+      inline: input.inline ?? isInlineObsidianConfigPath(input.path),
       onUploaded,
     },
   };

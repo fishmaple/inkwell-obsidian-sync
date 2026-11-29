@@ -3,8 +3,8 @@
  * hides that folder, so these files never show up in `Vault.getFiles()`; they
  * are read and written through the adapter instead.
  *
- * Only well-known, small configuration files are listed here. Plugin code,
- * caches, and Obsidian's own sync credentials stay out of the selection.
+ * Well-known settings and third-party plugin folders are listed here. Caches,
+ * Obsidian's own sync credentials, and Inkwell's own plugin stay out.
  */
 
 export type ObsidianConfigCategory =
@@ -12,7 +12,7 @@ export type ObsidianConfigCategory =
   | "pluginSwitches"
   | "themes"
   | "other"
-  | "pluginData"
+  | "thirdPartyPlugins"
   | "hotkeys"
   | "workspace";
 
@@ -25,8 +25,8 @@ export interface ObsidianConfigSettings {
   themes: boolean;
   /** Bookmarks, graph, templates, and the other small top-level JSON files. */
   other: boolean;
-  /** plugins/<id>/data.json. Off by default: plugin data often holds tokens. */
-  pluginData: boolean;
+  /** Other installed plugins: code, manifest, styles, and data. */
+  thirdPartyPlugins: boolean;
   /** hotkeys.json. Off by default: key bindings differ per keyboard. */
   hotkeys: boolean;
   /** workspace.json and workspace-mobile.json. Off by default: layout is per device. */
@@ -38,7 +38,7 @@ export const DEFAULT_OBSIDIAN_CONFIG: ObsidianConfigSettings = {
   pluginSwitches: true,
   themes: true,
   other: true,
-  pluginData: false,
+  thirdPartyPlugins: true,
   hotkeys: false,
   workspace: false,
 };
@@ -105,10 +105,10 @@ export function obsidianConfigCategory(
     return "themes";
   }
 
-  const plugin = /^plugins\/([^/]+)\/data\.json$/i.exec(rest);
+  const plugin = /^plugins\/([^/]+)\/(.+)$/i.exec(rest);
   if (plugin) {
     const id = (plugin[1] ?? "").toLowerCase();
-    return PRIVATE_PLUGIN_IDS.has(id) ? null : "pluginData";
+    return PRIVATE_PLUGIN_IDS.has(id) ? null : "thirdPartyPlugins";
   }
   return null;
 }
@@ -126,6 +126,12 @@ export function obsidianConfigEnabled(
 /** True when the path is any known config item, whether enabled or not. */
 export function isObsidianConfigPath(path: string, configDir = ".obsidian"): boolean {
   return obsidianConfigCategory(path, configDir) !== null;
+}
+
+/** Config files that should be kept in the database; plugin code stays in object storage. */
+export function isInlineObsidianConfigPath(path: string, configDir = ".obsidian"): boolean {
+  const category = obsidianConfigCategory(path, configDir);
+  return category !== null && category !== "thirdPartyPlugins";
 }
 
 /** True for anything under the config folder, including conflict copies. */

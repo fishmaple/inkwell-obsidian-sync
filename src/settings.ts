@@ -798,7 +798,7 @@ class SyncSettingsModal extends Modal {
       ["pluginSwitches", "configPluginSwitches", "configPluginSwitchesDesc"],
       ["themes", "configThemes", "configThemesDesc"],
       ["other", "configOther", "configOtherDesc"],
-      ["pluginData", "configPluginData", "configPluginDataDesc"],
+      ["thirdPartyPlugins", "configThirdPartyPlugins", "configThirdPartyPluginsDesc"],
       ["hotkeys", "configHotkeys", "configHotkeysDesc"],
       ["workspace", "configWorkspace", "configWorkspaceDesc"],
     ] as const satisfies ReadonlyArray<readonly [ObsidianConfigCategory, Parameters<typeof t>[0], Parameters<typeof t>[0]]>;
