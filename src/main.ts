@@ -255,6 +255,20 @@ export default class InkwellPlugin extends Plugin {
       if (next instanceof Node && title.contains(next)) return;
       this.cancelSyncTooltip();
     });
+    const tooltipObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of Array.from(record.addedNodes)) {
+          if (!(node instanceof HTMLElement)) continue;
+          const tooltip = node.classList.contains("tooltip") ? node : node.querySelector<HTMLElement>(".tooltip");
+          if (!tooltip) continue;
+          const hovered = document.querySelector<HTMLElement>(".nav-file-title:hover");
+          if (hovered?.dataset.path) this.augmentSyncTooltip(hovered.dataset.path);
+          return;
+        }
+      }
+    });
+    tooltipObserver.observe(document.body, { childList: true });
+    this.register(() => tooltipObserver.disconnect());
     this.register(() => {
       this.loginToken++;
       this.stopTimer?.();
