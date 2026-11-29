@@ -666,12 +666,22 @@ export default class InkwellPlugin extends Plugin {
 
   private syncTooltipText(path: string): string {
     const entry = Object.values(this.settings.index).find((item) => item.path === path);
-    if (entry?.syncedAt) return t("tooltipSyncedAt", { time: formatTooltipStamp(entry.syncedAt) });
     const file = this.app.vault.getAbstractFileByPath(path);
-    const maxBytes = clampMaxFileBytes(this.settings.maxFileBytes);
-    const skipped = file instanceof TFile
-      && (!isPathSyncSelected(this, path) || file.stat.size > maxBytes);
-    return skipped ? t("tooltipNotSelected") : t("tooltipNotSynced");
+    if (!(file instanceof TFile)) {
+      return entry?.syncedAt
+        ? t("tooltipSyncedAt", { time: formatTooltipStamp(entry.syncedAt) })
+        : t("tooltipPending");
+    }
+    if (!isPathSyncSelected(this, path)) return t("tooltipNotSelected");
+    if (file.stat.size > clampMaxFileBytes(this.settings.maxFileBytes)) return t("tooltipTooLarge");
+    if (entry?.syncedAt && !this.isPending(path, file.stat.mtime, file.stat.size, entry)) {
+      return t("tooltipSyncedAt", { time: formatTooltipStamp(entry.syncedAt) });
+    }
+    if (!this.settings.apiToken.trim() || !this.settings.accountId.trim()) return t("tooltipNotLoggedIn");
+    if (!this.settings.boundVault.trim() || !this.settings.boundVaultId.trim() || this.settings.boundAccountId !== this.settings.accountId) {
+      return t("tooltipNotBound");
+    }
+    return t("tooltipPending");
   }
 
   private decorateExplorer(): void {
