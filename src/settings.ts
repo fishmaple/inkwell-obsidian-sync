@@ -696,6 +696,7 @@ class SyncSettingsModal extends Modal {
   private excludePatterns: string[] = [];
   private excludeBox: HTMLElement | null = null;
   private obsidianConfig: ObsidianConfigSettings = { ...DEFAULT_OBSIDIAN_CONFIG };
+  private groupButtons: Array<{ button: HTMLButtonElement; suffixes: string[] }> = [];
 
   constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
     super(app);
@@ -707,6 +708,7 @@ class SyncSettingsModal extends Modal {
   }
 
   onOpen(): void {
+    this.groupButtons = [];
     this.titleEl.setText(t("syncSettings"));
     this.titleEl.addClass("inkwell-sync-title");
     this.contentEl.addClass("inkwell-sync-modal");
@@ -720,12 +722,31 @@ class SyncSettingsModal extends Modal {
       obsidian: t("groupObsidian"),
     } as const;
     for (const group of FILE_GROUPS) {
-      this.contentEl.createEl("h3", { text: names[group.id] });
+      const head = this.contentEl.createDiv({ cls: "inkwell-group-head" });
+      head.createEl("h3", { text: names[group.id] });
+      const selectAll = head.createEl("button", {
+        text: t("selectAll"),
+        cls: "inkwell-select-all",
+      });
       const grid = this.contentEl.createDiv({ cls: "inkwell-suffixes" });
       for (const suffix of group.suffixes) {
         this.suffixCheck(grid, suffix);
       }
+      this.groupButtons.push({ button: selectAll, suffixes: group.suffixes });
+      selectAll.onclick = () => {
+        const all = group.suffixes.every((suffix) => this.selected.has(suffix));
+        for (const suffix of group.suffixes) {
+          if (all) this.selected.delete(suffix);
+          else this.selected.add(suffix);
+        }
+        const inputs = grid.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+        inputs.forEach((input, index) => {
+          input.checked = this.selected.has(group.suffixes[index] ?? "");
+        });
+        this.refreshGroupButtons();
+      };
     }
+    this.refreshGroupButtons();
     this.contentEl.createEl("h3", { text: t("groupOther") });
     const other = this.contentEl.createEl("label", { cls: "inkwell-check" });
     const otherInput = other.createEl("input", { type: "checkbox" });
@@ -789,6 +810,13 @@ class SyncSettingsModal extends Modal {
     cancel.onclick = () => this.close();
   }
 
+  private refreshGroupButtons(): void {
+    for (const { button, suffixes } of this.groupButtons) {
+      const all = suffixes.every((suffix) => this.selected.has(suffix));
+      button.setText(all ? t("deselectAll") : t("selectAll"));
+    }
+  }
+
   private suffixCheck(grid: HTMLElement, suffix: string, removable = false): void {
     const row = grid.createDiv({ cls: "inkwell-check" });
     const label = row.createEl("label", { cls: "inkwell-check" });
@@ -797,6 +825,7 @@ class SyncSettingsModal extends Modal {
     input.onchange = () => {
       if (input.checked) this.selected.add(suffix);
       else this.selected.delete(suffix);
+      this.refreshGroupButtons();
     };
     label.createSpan({ text: `.${suffix}` });
     if (!removable) return;

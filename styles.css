@@ -280,3 +280,22 @@
   border-top: 1px solid rgba(255, 255, 255, 0.16);
   opacity: 0.78;
 }
+
+.inkwell-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 14px 0 4px;
+}
+
+.inkwell-group-head h3 {
+  margin: 0;
+}
+
+.inkwell-select-all {
+  height: auto;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+}
