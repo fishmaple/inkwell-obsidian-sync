@@ -1,7 +1,7 @@
 import { getLanguage } from "obsidian";
 
 const zh = {
-  title: "Inkwell",
+  title: "Inkwell Sync",
   intro: "把笔记同步到自己的服务器，或使用 Inkwell Business 托管。端到端加密按库打开，密钥只留在本机。",
   host: "服务器地址",
   hostDesc: "必填。填写自建服务器的完整地址，例如 https://sync.example.com。",
@@ -221,8 +221,8 @@ const zh = {
   tooltipPending: "Inkwell 待同步",
   tooltipNotLoggedIn: "Inkwell 未登录，待同步",
   tooltipNotBound: "Inkwell 未绑定，待同步",
-  tooltipTooLarge: "此文件超过大小上限，不同步",
-  tooltipNotSelected: "此文件按规则不同步",
+  tooltipTooLarge: "Inkwell 文件过大，取消同步",
+  tooltipNotSelected: "Inkwell排除规则命中，取消同步",
   large: "，跳过超大文件 {n} 个",
   badBackupPath: "备份里的路径无效",
   blockedPath: "备份路径不会写回本地：{path}",
@@ -403,7 +403,7 @@ const zh = {
 };
 
 const en: { [K in keyof typeof zh]: string } = {
-  title: "Inkwell",
+  title: "Inkwell Sync",
   intro: "Sync notes to your own server or the hosted Inkwell Business server. End-to-end encryption is optional per vault, and the key stays on this device.",
   host: "Server address",
   hostDesc: "Required. Enter the full address of your self-hosted server, for example https://sync.example.com.",
@@ -623,8 +623,8 @@ const en: { [K in keyof typeof zh]: string } = {
   tooltipPending: "Inkwell pending sync",
   tooltipNotLoggedIn: "Inkwell not signed in; pending sync",
   tooltipNotBound: "Inkwell has no bound vault; pending sync",
-  tooltipTooLarge: "This file exceeds the size limit; not synced",
-  tooltipNotSelected: "This file is excluded by the sync rules",
+  tooltipTooLarge: "Inkwell file is too large; sync cancelled",
+  tooltipNotSelected: "Inkwell exclusion rule matched; sync cancelled",
   large: ", skipped {n} large files",
   badBackupPath: "A backup path is invalid",
   blockedPath: "This backup path will not be written: {path}",
