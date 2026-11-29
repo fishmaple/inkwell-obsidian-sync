@@ -5,7 +5,7 @@ export function excludedPath(path: string, patterns: string[]): boolean {
     const pattern = raw.trim();
     if (!pattern || pattern.startsWith("#")) continue;
     const folder = pattern.endsWith("/");
-    const body = pattern.replace(/\/+$/, "");
+    const body = pattern.replace(/^\/+/, "").replace(/\/+$/, "");
     if (!body) continue;
     if (folder) {
       if (norm === body || norm.startsWith(`${body}/`)) return true;
