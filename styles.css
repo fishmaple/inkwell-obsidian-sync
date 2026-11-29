@@ -67,19 +67,30 @@
 }
 
 .inkwell-config-row {
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+  row-gap: 2px;
+  align-items: start;
+  margin: 8px 0 12px;
 }
 
 .inkwell-config-row input {
+  grid-column: 1;
+  grid-row: 1;
   margin-top: 2px;
 }
 
-.inkwell-config-text {
-  min-width: 0;
+.inkwell-config-row > .inkwell-config-name {
+  grid-column: 2;
+  grid-row: 1;
 }
 
-.inkwell-config-name {
-  display: block;
+.inkwell-config-row > .inkwell-status-line {
+  grid-column: 2;
+  grid-row: 2;
+  margin: 0;
+  padding: 0;
 }
 
 .inkwell-suffixes {

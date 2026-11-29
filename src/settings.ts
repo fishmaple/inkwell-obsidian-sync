@@ -775,9 +775,8 @@ class SyncSettingsModal extends Modal {
       toggle.onchange = () => {
         this.obsidianConfig[category] = toggle.checked;
       };
-      const text = row.createSpan({ cls: "inkwell-config-text" });
-      text.createSpan({ text: t(labelKey), cls: "inkwell-config-name" });
-      text.createEl("div", { text: t(descKey), cls: "inkwell-status-line" });
+      row.createSpan({ text: t(labelKey), cls: "inkwell-config-name" });
+      row.createEl("div", { text: t(descKey), cls: "inkwell-status-line" });
     }
     this.contentEl.createEl("h3", { text: t("excludePatterns") });
     this.contentEl.createEl("p", { text: t("excludePatternsDesc"), cls: "inkwell-status-line" });

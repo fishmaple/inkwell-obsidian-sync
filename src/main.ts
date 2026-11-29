@@ -611,13 +611,12 @@ export default class InkwellPlugin extends Plugin {
   }
 
   private decorateExplorer(): void {
-    const active = hasActiveBinding(this.settings);
     const maxBytes = clampMaxFileBytes(this.settings.maxFileBytes);
     const titles = this.app.workspace.containerEl.querySelectorAll<HTMLElement>(".nav-file-title[data-path]");
     for (const title of Array.from(titles)) {
       const path = title.dataset.path ?? "";
       const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
-      const skipped = active && file instanceof TFile
+      const skipped = file instanceof TFile
         && (!isPathSyncSelected(this, path) || file.stat.size > maxBytes);
       if (skipped) {
         title.addClass("inkwell-not-synced");
