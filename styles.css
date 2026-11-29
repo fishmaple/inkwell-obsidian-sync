@@ -59,6 +59,8 @@
   display: flex;
   gap: 8px;
   align-items: center;
+  padding: 4px 6px;
+  border-radius: 4px;
 }
 
 .inkwell-check input {
