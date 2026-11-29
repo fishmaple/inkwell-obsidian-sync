@@ -1,4 +1,4 @@
-import { Modal, Notice, PluginSettingTab, Setting, type App } from "obsidian";
+import { Modal, Notice, PluginSettingTab, Setting, setIcon, type App } from "obsidian";
 import { randomSecret } from "../shared/src/codec";
 import type { VaultStat } from "../shared/src/protocol";
 import { SyncClient, fetchHealth, openExternal, resolveSyncHost } from "./client";
@@ -697,6 +697,8 @@ class SyncSettingsModal extends Modal {
   private excludeBox: HTMLElement | null = null;
   private obsidianConfig: ObsidianConfigSettings = { ...DEFAULT_OBSIDIAN_CONFIG };
   private groupButtons: Array<{ button: HTMLButtonElement; suffixes: string[] }> = [];
+  private dirty = false;
+  private saveTimer: number | null = null;
 
   constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
     super(app);
@@ -709,6 +711,14 @@ class SyncSettingsModal extends Modal {
 
   onOpen(): void {
     this.groupButtons = [];
+    this.modalEl.addClass("inkwell-live-modal");
+    const close = this.modalEl.createEl("button", {
+      cls: "inkwell-modal-close",
+      attr: { "aria-label": t("close") },
+    });
+    setIcon(close, "x");
+    close.onclick = () => this.close();
+    this.containerEl.querySelector<HTMLElement>(".modal-bg")?.addEventListener("click", () => this.close());
     this.titleEl.setText(t("syncSettings"));
     this.titleEl.addClass("inkwell-sync-title");
     this.contentEl.addClass("inkwell-sync-modal");
@@ -744,6 +754,7 @@ class SyncSettingsModal extends Modal {
           input.checked = this.selected.has(group.suffixes[index] ?? "");
         });
         this.refreshGroupButtons();
+        this.scheduleSave();
       };
     }
     this.refreshGroupButtons();
@@ -753,6 +764,7 @@ class SyncSettingsModal extends Modal {
     otherInput.checked = this.includeOther;
     otherInput.onchange = () => {
       this.includeOther = otherInput.checked;
+      this.scheduleSave();
     };
     other.createSpan({ text: t("groupOtherDesc") });
     this.contentEl.createEl("h3", { text: t("customSuffixes") });
@@ -777,6 +789,7 @@ class SyncSettingsModal extends Modal {
       this.selected.add(suffix);
       input.value = "";
       this.renderCustom();
+      this.scheduleSave();
     };
     this.contentEl.createEl("h3", { text: t("obsidianConfigTitle") });
     this.contentEl.createEl("p", { text: t("obsidianConfigDesc"), cls: "inkwell-status-line" });
@@ -795,19 +808,36 @@ class SyncSettingsModal extends Modal {
       toggle.checked = this.obsidianConfig[category];
       toggle.onchange = () => {
         this.obsidianConfig[category] = toggle.checked;
+        this.scheduleSave();
       };
       row.createSpan({ text: t(labelKey), cls: "inkwell-config-name" });
       row.createEl("div", { text: t(descKey), cls: "inkwell-status-line" });
     }
     this.contentEl.createEl("h3", { text: t("excludePatterns") });
     this.contentEl.createEl("p", { text: t("excludePatternsDesc"), cls: "inkwell-status-line" });
+    const excludeAdd = this.contentEl.createDiv({ cls: "inkwell-exclude-add" });
+    const folderSelect = excludeAdd.createEl("select", {
+      cls: "inkwell-folder-select",
+      attr: { "aria-label": t("excludeChooseFolder") },
+    });
+    folderSelect.createEl("option", { text: t("excludeChooseFolder"), value: "" });
+    const folders = this.app.vault.getAllFolders(false)
+      .map((folder) => folder.path)
+      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")))
+      .sort((a, b) => a.localeCompare(b));
+    for (const path of folders) folderSelect.createEl("option", { text: path, value: path });
+    const addFolder = excludeAdd.createEl("button", { text: t("excludeAdd") });
+    addFolder.onclick = () => {
+      const path = folderSelect.value.trim();
+      if (!path) return;
+      const exists = this.excludePatterns.some((pattern) => pattern.replace(/^\/+|\/+$/g, "") === path);
+      if (!exists) this.excludePatterns.push(`${path}/`);
+      folderSelect.value = "";
+      this.renderExcludePatterns();
+      this.scheduleSave();
+    };
     this.excludeBox = this.contentEl.createDiv({ cls: "inkwell-exclude-list" });
     this.renderExcludePatterns();
-    const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
-    const ok = actions.createEl("button", { text: t("save"), cls: "mod-cta" });
-    ok.onclick = () => { void this.save(); };
-    const cancel = actions.createEl("button", { text: t("cancel") });
-    cancel.onclick = () => this.close();
   }
 
   private refreshGroupButtons(): void {
@@ -826,6 +856,7 @@ class SyncSettingsModal extends Modal {
       if (input.checked) this.selected.add(suffix);
       else this.selected.delete(suffix);
       this.refreshGroupButtons();
+      this.scheduleSave();
     };
     label.createSpan({ text: `.${suffix}` });
     if (!removable) return;
@@ -834,6 +865,7 @@ class SyncSettingsModal extends Modal {
       this.custom = this.custom.filter((item) => item !== suffix);
       this.selected.delete(suffix);
       this.renderCustom();
+      this.scheduleSave();
     };
   }
 
@@ -847,45 +879,35 @@ class SyncSettingsModal extends Modal {
     if (!this.excludeBox) return;
     this.excludeBox.empty();
     this.excludePatterns.forEach((pattern, index) => {
-      const row = this.excludeBox!.createDiv({ cls: "inkwell-exclude-row" });
-      const input = row.createEl("input", { type: "text" });
-      input.value = pattern;
-      input.onchange = () => {
-        const value = input.value.trim();
-        if (!value) this.excludePatterns.splice(index, 1);
-        else this.excludePatterns[index] = value;
-        this.renderExcludePatterns();
-      };
-      const remove = row.createEl("button", { text: t("remove") });
+      const row = this.excludeBox!.createDiv({ cls: "inkwell-exclude-item" });
+      row.createSpan({
+        text: pattern.replace(/^\/+|\/+$/g, ""),
+        cls: "inkwell-exclude-item-name",
+      });
+      const remove = row.createEl("button", { text: t("remove"), cls: "inkwell-exclude-remove" });
       remove.onclick = () => {
         this.excludePatterns.splice(index, 1);
         this.renderExcludePatterns();
+        this.scheduleSave();
       };
     });
     if (this.excludePatterns.length === 0) {
       this.excludeBox.createEl("p", { text: t("excludeEmpty"), cls: "inkwell-status-line" });
     }
-    const add = this.excludeBox.createDiv({ cls: "inkwell-exclude-row" });
-    const input = add.createEl("input", { type: "text" });
-    input.placeholder = t("excludeAddPlaceholder");
-    const commit = () => {
-      const value = input.value.trim();
-      if (!value) return;
-      if (!this.excludePatterns.includes(value)) this.excludePatterns.push(value);
-      input.value = "";
-      this.renderExcludePatterns();
-    };
-    const button = add.createEl("button", { text: t("excludeAdd") });
-    button.onclick = commit;
-    input.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        commit();
-      }
-    });
   }
 
-  private async save(): Promise<void> {
+  private scheduleSave(): void {
+    this.dirty = true;
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null;
+      void this.persist();
+    }, 150);
+  }
+
+  private async persist(): Promise<void> {
+    if (!this.dirty) return;
+    this.dirty = false;
     this.plugin.settings.customSuffixes = [...this.custom];
     this.plugin.settings.syncSuffixes = [...this.selected];
     this.plugin.settings.syncOther = this.includeOther;
@@ -897,10 +919,18 @@ class SyncSettingsModal extends Modal {
     this.plugin.settings.changeCursor = null;
     this.plugin.settings.pendingPullCount = 0;
     await this.plugin.saveSettings();
-    new Notice(t("suffixSaved"));
-    this.close();
-    this.done();
   }
+
+  onClose(): void {
+    if (this.saveTimer !== null) {
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    void this.persist()
+      .catch((error) => console.warn("Could not save sync settings", error))
+      .finally(() => this.done());
+  }
+
 }
 
 class VaultManageModal extends Modal {

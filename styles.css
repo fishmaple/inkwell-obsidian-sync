@@ -299,3 +299,84 @@
   font-size: 11px;
   line-height: 1.5;
 }
+
+.inkwell-live-modal {
+  position: relative;
+}
+
+.inkwell-live-modal .modal-close-button {
+  display: none;
+}
+
+.inkwell-modal-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  width: 28px;
+  height: 28px;
+  padding: 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+}
+
+.inkwell-modal-close:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.inkwell-modal-close svg {
+  width: 16px;
+  height: 16px;
+}
+
+.inkwell-exclude-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+
+.inkwell-exclude-add select {
+  flex: 1;
+  min-width: 0;
+}
+
+.inkwell-exclude-add button {
+  flex: none;
+}
+
+.inkwell-exclude-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 6px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+}
+
+.inkwell-exclude-item-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inkwell-exclude-remove {
+  flex: none;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 6px;
+  background: var(--background-modifier-error);
+  box-shadow: none;
+  color: var(--text-error);
+}
+
+.inkwell-exclude-remove:hover {
+  background: var(--background-modifier-error-hover);
+}
