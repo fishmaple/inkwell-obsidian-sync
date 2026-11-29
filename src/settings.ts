@@ -884,7 +884,7 @@ class SyncSettingsModal extends Modal {
         text: pattern.replace(/^\/+|\/+$/g, ""),
         cls: "inkwell-exclude-item-name",
       });
-      const remove = row.createEl("button", { text: t("remove"), cls: "inkwell-exclude-remove" });
+      const remove = row.createEl("button", { text: t("removeSuffix"), cls: "inkwell-exclude-remove" });
       remove.onclick = () => {
         this.excludePatterns.splice(index, 1);
         this.renderExcludePatterns();
