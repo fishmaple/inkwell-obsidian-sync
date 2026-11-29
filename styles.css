@@ -58,7 +58,28 @@
 .inkwell-check {
   display: flex;
   gap: 8px;
+  align-items: center;
+}
+
+.inkwell-check input {
+  flex: none;
+  margin: 0;
+}
+
+.inkwell-config-row {
   align-items: flex-start;
+}
+
+.inkwell-config-row input {
+  margin-top: 2px;
+}
+
+.inkwell-config-text {
+  min-width: 0;
+}
+
+.inkwell-config-name {
+  display: block;
 }
 
 .inkwell-suffixes {
@@ -226,4 +247,16 @@
 .inkwell-sync-modal .setting-item-description {
   font-size: 12.5px;
   line-height: 1.45;
+}
+
+.nav-file-title.inkwell-not-synced::after {
+  content: attr(data-inkwell-sync-label);
+  margin-left: auto;
+  padding: 0 4px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 4px;
+  color: var(--text-faint);
+  font-size: 9px;
+  line-height: 1.6;
+  flex: none;
 }

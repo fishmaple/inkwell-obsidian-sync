@@ -16,7 +16,7 @@ import { DEFAULT_OBSIDIAN_CONFIG, normalizeObsidianConfig, type ObsidianConfigSe
 import { FileHistoryModal } from "./history";
 import { InkwellSettingTab } from "./settings";
 import { formatLiveStatus, normalizeSyncMode, passForPull, passForSync, shouldNoticePendingPull, showsPullCommand, statusBarActivatesPull, type SyncMode } from "./sync-mode";
-import { RestoreModal, clampTransferParallel, isSyncablePath, propagatePlugin, pushVault, restoreVault, type RestoreMode } from "./sync";
+import { RestoreModal, clampTransferParallel, isPathSyncSelected, isSyncablePath, propagatePlugin, pushVault, restoreVault, type RestoreMode } from "./sync";
 
 export interface FileIndexEntry {
   path: string;
@@ -241,6 +241,8 @@ export default class InkwellPlugin extends Plugin {
       if (file && isSyncablePath(file.path, this.settings.obsidianConfig)) this.dirtyPaths.add(file.path);
       this.refreshLiveStatus();
     }));
+    this.registerInterval(window.setInterval(() => this.decorateExplorer(), 1500));
+    this.app.workspace.onLayoutReady(() => this.decorateExplorer());
     this.register(() => {
       this.loginToken++;
       this.stopTimer?.();
@@ -606,6 +608,27 @@ export default class InkwellPlugin extends Plugin {
     if (!this.settings.secretKey && shared.secretKey) this.setSecret(shared.secretKey);
     this.setLogin(shared.accountId ?? "", shared.apiToken ?? "", shared.displayName ?? "", shared.loginCode ?? "");
     return true;
+  }
+
+  private decorateExplorer(): void {
+    const active = hasActiveBinding(this.settings);
+    const maxBytes = clampMaxFileBytes(this.settings.maxFileBytes);
+    const titles = this.app.workspace.containerEl.querySelectorAll<HTMLElement>(".nav-file-title[data-path]");
+    for (const title of Array.from(titles)) {
+      const path = title.dataset.path ?? "";
+      const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
+      const skipped = active && file instanceof TFile
+        && (!isPathSyncSelected(this, path) || file.stat.size > maxBytes);
+      if (skipped) {
+        title.addClass("inkwell-not-synced");
+        if (title.getAttribute("data-inkwell-sync-label") !== t("notSyncedBadge")) {
+          title.setAttribute("data-inkwell-sync-label", t("notSyncedBadge"));
+        }
+      } else if (title.hasClass("inkwell-not-synced")) {
+        title.removeClass("inkwell-not-synced");
+        title.removeAttribute("data-inkwell-sync-label");
+      }
+    }
   }
 
   refreshLiveStatus(): void {

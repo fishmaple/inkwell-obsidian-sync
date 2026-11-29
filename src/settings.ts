@@ -711,7 +711,6 @@ class SyncSettingsModal extends Modal {
     this.titleEl.addClass("inkwell-sync-title");
     this.contentEl.addClass("inkwell-sync-modal");
     this.contentEl.createEl("p", { text: t("syncSettingsDesc") });
-    this.contentEl.createEl("h3", { text: t("syncTypes") });
     this.contentEl.createEl("p", { text: t("syncTypesDesc"), cls: "inkwell-status-line" });
     const names = {
       image: t("groupImage"),
@@ -727,6 +726,14 @@ class SyncSettingsModal extends Modal {
         this.suffixCheck(grid, suffix);
       }
     }
+    this.contentEl.createEl("h3", { text: t("groupOther") });
+    const other = this.contentEl.createEl("label", { cls: "inkwell-check" });
+    const otherInput = other.createEl("input", { type: "checkbox" });
+    otherInput.checked = this.includeOther;
+    otherInput.onchange = () => {
+      this.includeOther = otherInput.checked;
+    };
+    other.createSpan({ text: t("groupOtherDesc") });
     this.contentEl.createEl("h3", { text: t("customSuffixes") });
     this.contentEl.createEl("p", { text: t("customSuffixDesc"), cls: "inkwell-status-line" });
     this.customBox = this.contentEl.createDiv({ cls: "inkwell-suffixes" });
@@ -750,14 +757,6 @@ class SyncSettingsModal extends Modal {
       input.value = "";
       this.renderCustom();
     };
-    this.contentEl.createEl("h3", { text: t("groupOther") });
-    const other = this.contentEl.createEl("label", { cls: "inkwell-check" });
-    const otherInput = other.createEl("input", { type: "checkbox" });
-    otherInput.checked = this.includeOther;
-    otherInput.onchange = () => {
-      this.includeOther = otherInput.checked;
-    };
-    other.createSpan({ text: t("groupOtherDesc") });
     this.contentEl.createEl("h3", { text: t("obsidianConfigTitle") });
     this.contentEl.createEl("p", { text: t("obsidianConfigDesc"), cls: "inkwell-status-line" });
     const configRows = [
@@ -770,14 +769,14 @@ class SyncSettingsModal extends Modal {
       ["workspace", "configWorkspace", "configWorkspaceDesc"],
     ] as const satisfies ReadonlyArray<readonly [ObsidianConfigCategory, Parameters<typeof t>[0], Parameters<typeof t>[0]]>;
     for (const [category, labelKey, descKey] of configRows) {
-      const row = this.contentEl.createEl("label", { cls: "inkwell-check" });
+      const row = this.contentEl.createEl("label", { cls: "inkwell-check inkwell-config-row" });
       const toggle = row.createEl("input", { type: "checkbox" });
       toggle.checked = this.obsidianConfig[category];
       toggle.onchange = () => {
         this.obsidianConfig[category] = toggle.checked;
       };
-      const text = row.createSpan();
-      text.createSpan({ text: t(labelKey) });
+      const text = row.createSpan({ cls: "inkwell-config-text" });
+      text.createSpan({ text: t(labelKey), cls: "inkwell-config-name" });
       text.createEl("div", { text: t(descKey), cls: "inkwell-status-line" });
     }
     this.contentEl.createEl("h3", { text: t("excludePatterns") });

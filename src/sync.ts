@@ -1371,6 +1371,10 @@ async function pullRemote(
   return true;
 }
 
+export function isPathSyncSelected(plugin: InkwellPlugin, path: string): boolean {
+  return shouldSync(plugin, path);
+}
+
 function shouldSync(plugin: InkwellPlugin, path: string): boolean {
   const normalized = path.replaceAll("\\", "/");
   if (PLUGIN_FILES.has(normalized)) return true;
