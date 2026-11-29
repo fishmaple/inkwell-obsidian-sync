@@ -154,6 +154,7 @@ export default class InkwellPlugin extends Plugin {
   private statusBar: HTMLElement | null = null;
   private ribbonEl: HTMLElement | null = null;
   private dirtyPaths = new Set<string>();
+  private tooltipTimer: number | null = null;
   private pendingLogin: { host: string; state: string; expiresAt: number } | null = null;
   onAccountFilled?: (accountId: string) => void;
   onSyncMeta?: () => void;
@@ -243,6 +244,17 @@ export default class InkwellPlugin extends Plugin {
     }));
     this.registerInterval(window.setInterval(() => this.decorateExplorer(), 1500));
     this.app.workspace.onLayoutReady(() => this.decorateExplorer());
+    this.registerDomEvent(this.app.workspace.containerEl, "pointerover", (event) => {
+      const title = (event.target as HTMLElement | null)?.closest<HTMLElement>(".nav-file-title[data-path]");
+      if (title?.dataset.path) this.queueSyncTooltip(title.dataset.path);
+    });
+    this.registerDomEvent(this.app.workspace.containerEl, "pointerout", (event) => {
+      const title = (event.target as HTMLElement | null)?.closest<HTMLElement>(".nav-file-title[data-path]");
+      if (!title) return;
+      const next = event.relatedTarget;
+      if (next instanceof Node && title.contains(next)) return;
+      this.cancelSyncTooltip();
+    });
     this.register(() => {
       this.loginToken++;
       this.stopTimer?.();
@@ -610,6 +622,44 @@ export default class InkwellPlugin extends Plugin {
     return true;
   }
 
+  private queueSyncTooltip(path: string): void {
+    this.cancelSyncTooltip();
+    this.tooltipTimer = window.setTimeout(() => {
+      this.tooltipTimer = null;
+      this.augmentSyncTooltip(path);
+    }, 1100);
+  }
+
+  private cancelSyncTooltip(): void {
+    if (this.tooltipTimer !== null) {
+      window.clearTimeout(this.tooltipTimer);
+      this.tooltipTimer = null;
+    }
+  }
+
+  private augmentSyncTooltip(path: string): void {
+    const hovered = document.querySelector<HTMLElement>(".nav-file-title:hover");
+    if (hovered?.dataset.path !== path) return;
+    const tooltip = document.querySelector<HTMLElement>(".tooltip");
+    if (!tooltip || !tooltip.isConnected || tooltip.querySelector(".inkwell-sync-tooltip")) return;
+    const line = document.createElement("div");
+    line.className = "inkwell-sync-tooltip";
+    line.textContent = this.syncTooltipText(path);
+    tooltip.appendChild(line);
+    tooltip.style.width = "";
+    tooltip.style.height = "";
+  }
+
+  private syncTooltipText(path: string): string {
+    const entry = Object.values(this.settings.index).find((item) => item.path === path);
+    if (entry?.syncedAt) return t("tooltipSyncedAt", { time: formatTooltipStamp(entry.syncedAt) });
+    const file = this.app.vault.getAbstractFileByPath(path);
+    const maxBytes = clampMaxFileBytes(this.settings.maxFileBytes);
+    const skipped = file instanceof TFile
+      && (!isPathSyncSelected(this, path) || file.stat.size > maxBytes);
+    return skipped ? t("tooltipNotSelected") : t("tooltipNotSynced");
+  }
+
   private decorateExplorer(): void {
     const maxBytes = clampMaxFileBytes(this.settings.maxFileBytes);
     const titles = this.app.workspace.containerEl.querySelectorAll<HTMLElement>(".nav-file-title[data-path]");
@@ -834,6 +884,12 @@ function normalizeBindings(value: unknown): Record<string, VaultBinding> {
 export function clampAutoSyncSeconds(seconds: number): number {
   if (!Number.isFinite(seconds)) return 30;
   return Math.min(86400, Math.max(30, Math.floor(seconds)));
+}
+
+function formatTooltipStamp(ms: number): string {
+  const date = new Date(ms);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function formatStamp(ms: number): string {

@@ -271,3 +271,10 @@
   line-height: 1.6;
   flex: none;
 }
+
+.tooltip .inkwell-sync-tooltip {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+  opacity: 0.78;
+}
