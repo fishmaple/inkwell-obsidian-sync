@@ -770,7 +770,7 @@ class SyncSettingsModal extends Modal {
     other.createSpan({ text: t("groupOtherDesc") });
     this.contentEl.createEl("h3", { text: t("customSuffixes") });
     this.contentEl.createEl("p", { text: t("customSuffixDesc"), cls: "inkwell-status-line" });
-    this.customBox = this.contentEl.createDiv({ cls: "inkwell-suffixes" });
+    this.customBox = this.contentEl.createDiv({ cls: "inkwell-suffixes inkwell-custom-suffixes" });
     this.renderCustom();
     const addRow = this.contentEl.createDiv({ cls: "inkwell-name" });
     const input = addRow.createEl("input", { type: "text" });
@@ -863,7 +863,7 @@ class SyncSettingsModal extends Modal {
   }
 
   private suffixCheck(grid: HTMLElement, suffix: string, removable = false): void {
-    const row = grid.createDiv({ cls: "inkwell-check" });
+    const row = grid.createDiv({ cls: removable ? "inkwell-suffix-item" : "inkwell-check" });
     const label = row.createEl("label", { cls: "inkwell-check" });
     const input = label.createEl("input", { type: "checkbox" });
     input.checked = this.selected.has(suffix);

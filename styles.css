@@ -114,6 +114,39 @@
   margin: 0;
 }
 
+.inkwell-suffixes.inkwell-custom-suffixes {
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+}
+
+.inkwell-custom-suffixes .inkwell-suffix-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 2px;
+  border-radius: 5px;
+}
+
+.inkwell-custom-suffixes .inkwell-suffix-item > .inkwell-check {
+  min-width: 0;
+  padding: 0;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.inkwell-custom-suffixes .inkwell-suffix-item > .inkwell-check input {
+  flex: none;
+  margin: 0;
+}
+
+.inkwell-custom-suffixes .inkwell-suffix-item > button {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .inkwell-conflict-modal {
   width: min(860px, 92vw);
 }
