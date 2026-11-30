@@ -14,9 +14,12 @@ import {
   type UrlListResponse,
   type VaultStat,
 } from "../shared/src/protocol";
+import { t } from "./i18n";
 
 export function resolveSyncHost(input: string): string {
-  return normalizeHost(input);
+  const trimmed = input.trim();
+  if (!trimmed) throw new Error(t("hostRequired"));
+  return normalizeHost(trimmed);
 }
 
 export interface ServerHealth {
@@ -27,6 +30,7 @@ export interface ServerHealth {
   requireEncryption: boolean;
   oidc: boolean;
   devLogin: boolean;
+  batchSize?: number;
 }
 
 export interface Bootstrap {
@@ -71,18 +75,27 @@ export async function pollDevice(host: string, code: string): Promise<{ pending:
 
 export class SessionExpiredError extends Error {
   constructor() {
-    super("The login expired. Log in again.");
+    super(t("sessionExpired"));
     this.name = "SessionExpiredError";
   }
 }
 
-let commitTail: Promise<void> = Promise.resolve();
-
-function queueCommit<T>(work: () => Promise<T>): Promise<T> {
-  const run = commitTail.then(work, work);
-  commitTail = run.then(() => undefined, () => undefined);
-  return run;
+export interface BatchUploadRequest {
+  fileId: string;
+  parentRev: number | null;
+  bytes: number;
+  sha256: string;
+  content: string;
+  commit: Record<string, unknown>;
+  /** Keep small config files in the server database instead of object storage. */
+  inline?: boolean;
+  onUploaded?: () => void;
 }
+
+export type BatchUploadOutcome =
+  | { fileId: string; result: PutResult & { versionId?: string; historyKind?: VersionKind; flush?: FlushWindow } }
+  | { fileId: string; conflict: SyncConflictError }
+  | { fileId: string; error: Error };
 
 export class SyncClient {
   constructor(
@@ -117,20 +130,24 @@ export class SyncClient {
       historyKind?: VersionKind;
       patchCipher?: PayloadCipher;
     },
+    inline = false,
   ): Promise<PutResult & { versionId?: string; historyKind?: VersionKind; flush?: FlushWindow }> {
     const content = JSON.stringify(payload.contentCipher);
     const bytes = new TextEncoder().encode(content).byteLength;
     const parentRev = payload.parentRev ?? null;
+    const perfStarted = Date.now();
     const listed = await this.urlList(payload.vaultId || payload.vault, {
-      uploads: [{ fileId, parentRev, bytes, sha256: sha256Hex(content) }],
+      uploads: [{ fileId, parentRev, bytes, sha256: sha256Hex(content), inline }],
     });
+    const urlMs = Date.now() - perfStarted;
     const conflict = listed.conflicts.find((item) => item.fileId === fileId);
     if (conflict) throw new SyncConflictError(conflict.reason, conflictFile(conflict.file));
     const upload = listed.uploads.find((item) => item.fileId === fileId);
     if (!upload) throw new Error("The server did not return an upload URL");
     const sent = await transfer("PUT", upload.url, content, upload.headers);
+    const putMs = Date.now() - perfStarted - urlMs;
     if (sent.status >= 400) throw new Error(errorMessage(sent));
-    const response = await queueCommit(() => send("POST", `${this.host}/api/v1/objects/${fileId}/commit`, {
+    const response = await send("POST", `${this.host}/api/v1/objects/${fileId}/commit`, {
       authorization: `Bearer ${this.token}`,
       "content-type": "application/json; charset=utf-8",
     }, JSON.stringify({
@@ -150,13 +167,20 @@ export class SyncClient {
       ...(typeof history?.autoLimit === "number" ? { autoLimit: history.autoLimit } : {}),
       ...(history?.historyKind ? { historyKind: history.historyKind } : {}),
       ...(history?.patchCipher ? { patchCipher: history.patchCipher } : {}),
-    }), this.onRetry));
+      ...(history?.historyKind === "checkpoint" && bytes <= 512 * 1024
+        ? { checkpointCipher: payload.contentCipher }
+        : {}),
+    }), this.onRetry);
     const body = response.json as Partial<ConflictBody & PutResult> | null;
     if (response.status === 401) throw new SessionExpiredError();
     if (response.status === 409 && body && (body.reason === "parent_rev" || body.reason === "deleted")) {
       throw new SyncConflictError(body.reason, conflictFile(body.file));
     }
     if (response.status >= 400) throw new Error(errorMessage(response));
+    const totalMs = Date.now() - perfStarted;
+    if (totalMs >= 2000) {
+      console.log(`[inkwell][perf] slow upload file=${fileId.slice(0, 12)} bytes=${bytes} url=${urlMs}ms put=${putMs}ms commit=${totalMs - urlMs - putMs}ms total=${totalMs}ms`);
+    }
     return {
       ok: true,
       rev: typeof body?.rev === "number" ? body.rev : 0,
@@ -167,6 +191,111 @@ export class SyncClient {
       updatedAt: typeof body?.updatedAt === "number" ? body.updatedAt : Date.now(),
       ...readHistory(body),
     };
+  }
+
+  async putObjects(requests: BatchUploadRequest[], concurrency = 10): Promise<BatchUploadOutcome[]> {
+    if (requests.length === 0) return [];
+    const first = requests[0];
+    const vault = String(first.commit.vaultId ?? first.commit.vault ?? "");
+    const listed = await this.urlList(vault, {
+      uploads: requests.map((item) => ({
+        fileId: item.fileId,
+        parentRev: item.parentRev,
+        bytes: item.bytes,
+        sha256: item.sha256,
+        inline: item.inline === true,
+      })),
+    });
+    const conflicts = new Map(listed.conflicts.map((item) => [item.fileId, item]));
+    const uploads = new Map(listed.uploads.map((item) => [item.fileId, item]));
+    const outcomes = new Map<string, BatchUploadOutcome>();
+    for (const item of requests) {
+      const conflict = conflicts.get(item.fileId);
+      if (conflict) {
+        outcomes.set(item.fileId, {
+          fileId: item.fileId,
+          conflict: new SyncConflictError(conflict.reason, conflictFile(conflict.file)),
+        });
+        continue;
+      }
+      if (!uploads.has(item.fileId)) {
+        outcomes.set(item.fileId, { fileId: item.fileId, error: new Error("The server did not return an upload URL") });
+      }
+    }
+    const pending = requests.filter((item) => !outcomes.has(item.fileId));
+    await runPoolMap(pending, concurrency, async (item) => {
+      const upload = uploads.get(item.fileId);
+      if (!upload) return;
+      try {
+        const sent = await transfer("PUT", upload.url, item.content, upload.headers);
+        if (sent.status >= 400) {
+          outcomes.set(item.fileId, { fileId: item.fileId, error: new Error(errorMessage(sent)) });
+          return;
+        }
+        item.onUploaded?.();
+      } catch (error) {
+        outcomes.set(item.fileId, { fileId: item.fileId, error: error instanceof Error ? error : new Error(String(error)) });
+      }
+    });
+    const committed = requests.filter((item) => !outcomes.has(item.fileId));
+    if (committed.length === 0) return finalOutcomes(requests, outcomes);
+    const response = await send("POST", `${this.host}/api/v1/objects/commit-batch`, {
+      authorization: `Bearer ${this.token}`,
+      "content-type": "application/json; charset=utf-8",
+    }, JSON.stringify({
+      commits: committed.map((item) => ({
+        fileId: item.fileId,
+        body: { ...item.commit, blobBytes: item.bytes },
+      })),
+    }), this.onRetry);
+    if (response.status === 401) throw new SessionExpiredError();
+    if (response.status >= 400) {
+      const message = errorMessage(response);
+      for (const item of committed) outcomes.set(item.fileId, { fileId: item.fileId, error: new Error(message) });
+      return finalOutcomes(requests, outcomes);
+    }
+    const body = response.json as { results?: Array<{ fileId?: unknown; status?: unknown; body?: unknown }> } | null;
+    const results = new Map<string, { status: number; body: unknown }>();
+    for (const item of body?.results ?? []) {
+      if (typeof item?.fileId === "string" && typeof item.status === "number") {
+        results.set(item.fileId, { status: item.status, body: item.body });
+      }
+    }
+    for (const item of committed) {
+      const result = results.get(item.fileId);
+      if (!result) {
+        outcomes.set(item.fileId, { fileId: item.fileId, error: new Error("The server did not return a commit result") });
+        continue;
+      }
+      const payload = result.body as Partial<ConflictBody & PutResult> | null;
+      const commit = item.commit;
+      if (result.status >= 200 && result.status < 300) {
+        const rawEncoding = payload?.encoding ?? commit.encoding;
+        const encoding: "plain" | "e2ee" = rawEncoding === "e2ee" ? "e2ee" : "plain";
+        outcomes.set(item.fileId, {
+          fileId: item.fileId,
+          result: {
+            ok: true,
+            rev: typeof payload?.rev === "number" ? payload.rev : 0,
+            contentMac: typeof payload?.contentMac === "string" ? payload.contentMac : String(commit.contentMac ?? ""),
+            mtime: typeof payload?.mtime === "number" ? payload.mtime : Number(commit.mtime ?? 0),
+            encoding,
+            size: typeof payload?.size === "number" ? payload.size : Number(commit.size ?? 0),
+            updatedAt: typeof payload?.updatedAt === "number" ? payload.updatedAt : Date.now(),
+            ...readHistory(payload),
+          },
+        });
+      } else if (result.status === 409 && payload && (payload.reason === "parent_rev" || payload.reason === "deleted")) {
+        outcomes.set(item.fileId, {
+          fileId: item.fileId,
+          conflict: new SyncConflictError(payload.reason, conflictFile(payload.file as RemoteFile | null)),
+        });
+      } else {
+        const message = typeof payload?.error === "string" ? payload.error : `Commit failed (${result.status})`;
+        outcomes.set(item.fileId, { fileId: item.fileId, error: new Error(message) });
+      }
+    }
+    return finalOutcomes(requests, outcomes);
   }
 
   async putCheckpoint(
@@ -228,8 +357,8 @@ export class SyncClient {
     return publicJson(this.host, "POST", "/api/v1/login", { loginId, password });
   }
 
-  redeemPairing(code: string): Promise<{ accountId: string; displayName: string; apiToken: string }> {
-    return publicJson(this.host, "POST", "/api/v1/pairing/redeem", { code });
+  redeemPairing(code: string, secret: string): Promise<{ accountId: string; displayName: string; apiToken: string; loginCode?: string }> {
+    return publicJson(this.host, "POST", "/api/v1/pairing/redeem", { code, secret });
   }
 
   changePassword(current: string, next: string): Promise<{ ok: boolean }> {
@@ -248,7 +377,7 @@ export class SyncClient {
     return this.authed("POST", `/api/v1/trash/${fileId}/restore`, { vaultId });
   }
 
-  urlList(vault: string, query: { downloads?: string[]; uploads?: { fileId: string; parentRev?: number | null; bytes: number; sha256?: string }[] }): Promise<UrlListResponse> {
+  urlList(vault: string, query: { downloads?: string[]; uploads?: { fileId: string; parentRev?: number | null; bytes: number; sha256?: string; inline?: boolean }[] }): Promise<UrlListResponse> {
     return this.authed<UrlListResponse>("POST", "/api/v1/urls", {
       vault,
       downloads: query.downloads ?? [],
@@ -446,13 +575,37 @@ async function transfer(method: "GET" | "PUT", url: string, body?: string, extra
   return send(method, url, headers, body, undefined, 120_000);
 }
 
-function sha256Hex(text: string): string {
+export function sha256Hex(text: string): string {
   try {
     const crypto = require("crypto") as { createHash: (algorithm: string) => { update: (value: string) => { digest: (encoding: string) => string } } };
     return crypto.createHash("sha256").update(text).digest("hex");
   } catch {
     return "";
   }
+}
+
+async function runPoolMap<T, R>(items: T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await worker(items[index]);
+    }
+  }));
+  return results;
+}
+
+function finalOutcomes(
+  requests: BatchUploadRequest[],
+  outcomes: Map<string, BatchUploadOutcome>,
+): BatchUploadOutcome[] {
+  return requests.map((item) => outcomes.get(item.fileId) ?? {
+    fileId: item.fileId,
+    error: new Error("The upload did not finish"),
+  });
 }
 
 async function send(

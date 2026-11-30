@@ -13,11 +13,12 @@ import {
   rememberCheckpointRetry,
   type CheckpointFlushCounts,
 } from "./checkpoint-retry";
-import { SyncClient, SyncConflictError, fetchBootstrap, openExternal, resolveSyncHost } from "./client";
+import { SyncClient, SyncConflictError, fetchBootstrap, fetchHealth, openExternal, resolveSyncHost, sha256Hex, type BatchUploadRequest } from "./client";
 import { askConflict, type ConflictChoice, type ConflictView } from "./conflict";
 import { excludedPath } from "./exclude";
 import { clampMaxFileBytes } from "./limits";
 import { suffixSelected } from "./file-kinds";
+import { obsidianConfigCategory, obsidianConfigEnabled, isConfigDirPath, isInlineObsidianConfigPath, isObsidianConfigPath, type ObsidianConfigSettings } from "./obsidian-config";
 import { t } from "./i18n";
 import { isDesktopApp, obsidianConfigDir, warnMissingObsidianConfig } from "./obsidian-dir";
 import type InkwellPlugin from "./main";
@@ -41,10 +42,145 @@ const PLUGIN_FILES = new Set([
   ".obsidian/plugins/inkwell/styles.css",
 ]);
 
-export function isSyncablePath(path: string): boolean {
+export function isSyncablePath(
+  path: string,
+  obsidianConfig?: ObsidianConfigSettings,
+  configDir = ".obsidian",
+  allowDisabledConfig = false,
+): boolean {
   const normalized = path.replaceAll("\\", "/");
   if (PLUGIN_FILES.has(normalized)) return true;
+  if (isObsidianConfigPath(normalized, configDir)) {
+    return allowDisabledConfig || obsidianConfigEnabled(normalized, obsidianConfig, configDir);
+  }
   return normalized.split("/").every((part) => part && !BLOCKED.has(part));
+}
+
+interface LocalFile {
+  path: string;
+  mtime: number;
+  size: number;
+  config: boolean;
+  inline: boolean;
+  readBinary: () => Promise<ArrayBuffer>;
+}
+
+/**
+ * `Vault.getFiles()` omits the config folder, so the selected Obsidian
+ * settings are enumerated through the adapter. Only known small config files
+ * are collected; plugin code and caches never enter the sync set.
+ */
+async function collectLocalFiles(plugin: InkwellPlugin): Promise<LocalFile[]> {
+  const vault = plugin.app.vault;
+  const configDir = vault.configDir || ".obsidian";
+  const settings = plugin.settings.obsidianConfig;
+  const patterns = plugin.settings.excludePatterns ?? [];
+  const files: LocalFile[] = vault.getFiles()
+    .filter((file) => shouldSync(plugin, file.path))
+    .map((file) => ({
+      path: file.path,
+      mtime: file.stat.mtime,
+      size: file.stat.size,
+      config: false,
+      inline: false,
+      readBinary: () => vault.readBinary(file),
+    }));
+  const seenPaths = new Set(files.map((file) => file.path));
+
+  const add = async (path: string): Promise<void> => {
+    if (seenPaths.has(path)) return;
+    const category = obsidianConfigCategory(path, configDir);
+    if (!category || !settings[category]) return;
+    if (excludedPath(path, patterns)) return;
+    try {
+      const stat = await vault.adapter.stat(path);
+      if (!stat || typeof stat.mtime !== "number") return;
+      seenPaths.add(path);
+      files.push({
+        path,
+        mtime: stat.mtime,
+        size: typeof stat.size === "number" ? stat.size : 0,
+        config: true,
+        inline: isInlineObsidianConfigPath(path, configDir),
+        readBinary: () => vault.adapter.readBinary(path),
+      });
+    } catch (error) {
+      console.warn(`Could not inspect Obsidian config file ${path}`, error);
+    }
+  };
+
+  const walk = async (folder: string): Promise<void> => {
+    let listed: { files: string[]; folders: string[] };
+    try {
+      listed = await vault.adapter.list(folder);
+    } catch {
+      return;
+    }
+    for (const path of listed.files) await add(path);
+    for (const child of listed.folders) await walk(child);
+  };
+
+  try {
+    const top = await vault.adapter.list(configDir);
+    for (const path of top.files) await add(path);
+  } catch {
+    // No config folder yet, or the adapter cannot see it.
+  }
+  await walk(`${configDir}/themes`);
+  await walk(`${configDir}/snippets`);
+  try {
+    const plugins = await vault.adapter.list(`${configDir}/plugins`);
+    for (const folder of plugins.folders) {
+      if (folder.split("/").pop()?.toLowerCase() === "inkwell") continue;
+      await walk(folder);
+    }
+  } catch {
+    // No community plugins.
+  }
+  return files;
+}
+
+async function localFileExists(plugin: InkwellPlugin, path: string): Promise<boolean> {
+  const configDir = plugin.app.vault.configDir || ".obsidian";
+  if (isConfigDirPath(path, configDir)) {
+    try {
+      return await plugin.app.vault.adapter.exists(path);
+    } catch {
+      return false;
+    }
+  }
+  return plugin.app.vault.getAbstractFileByPath(path) instanceof TFile;
+}
+
+async function readLocalFile(plugin: InkwellPlugin, path: string): Promise<{ plain: Uint8Array; mtime: number; size: number } | null> {
+  const configDir = plugin.app.vault.configDir || ".obsidian";
+  if (isConfigDirPath(path, configDir)) {
+    try {
+      const stat = await plugin.app.vault.adapter.stat(path);
+      if (!stat) return null;
+      const plain = new Uint8Array(await plugin.app.vault.adapter.readBinary(path));
+      return { plain, mtime: stat.mtime, size: plain.byteLength };
+    } catch {
+      return null;
+    }
+  }
+  const file = plugin.app.vault.getAbstractFileByPath(path);
+  if (!(file instanceof TFile)) return null;
+  return {
+    plain: new Uint8Array(await plugin.app.vault.readBinary(file)),
+    mtime: file.stat.mtime,
+    size: file.stat.size,
+  };
+}
+
+async function deleteLocalPath(plugin: InkwellPlugin, path: string): Promise<void> {
+  const configDir = plugin.app.vault.configDir || ".obsidian";
+  if (isConfigDirPath(path, configDir)) {
+    await plugin.app.vault.adapter.remove(path);
+    return;
+  }
+  const file = plugin.app.vault.getAbstractFileByPath(path);
+  if (file instanceof TFile) await plugin.app.vault.delete(file);
 }
 
 export function propagatePlugin(plugin: InkwellPlugin): string[] {
@@ -113,7 +249,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     const boot = await fetchBootstrap(ready.host, plugin.settings.accessToken);
     if (boot.requireEncryption) throw new Error(t("serverEncrypt"));
   }
-  const files = plugin.app.vault.getFiles().filter((file) => shouldSync(plugin, file.path));
+  const files = await collectLocalFiles(plugin);
   const loaded = await loadRemote(plugin, ready);
   const remote = loaded.remote;
   const seen = new Set<string>();
@@ -131,7 +267,8 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const uploads: Parameters<typeof uploadTracked>[3][] = [];
   const conflictJobs: Parameters<typeof pendingConflict>[1][] = [];
   const total = files.length + remote.size;
-  const counts = () => uploaded + downloaded + unchanged + removed;
+  let uploadProgress = 0;
+  const progressCounts = () => downloaded + unchanged + removed + uploadProgress;
 
   for (const file of files) {
     const fileId = indexedFileId(index, file.path) ?? (ready.keys
@@ -140,7 +277,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     seen.add(fileId);
     const cached = index[fileId];
     const remoteFile = remote.get(fileId) ?? null;
-    const plain = new Uint8Array(await plugin.app.vault.readBinary(file));
+    const plain = new Uint8Array(await file.readBinary());
     const mac = await fingerprint(ready, plain);
     const action = decideSyncAction({
       local: { contentMac: mac, encoding },
@@ -149,15 +286,15 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     });
     const pathDirty = cached?.path === file.path && cached.pathDirty === true;
     if (action.type === "unchanged" && !pathDirty) {
-      index[fileId] = syncedEntry(file.path, file.stat.mtime, file.stat.size, mac, encoding, remoteRev(remoteFile ?? {}) || cached?.rev);
+      index[fileId] = syncedEntry(file.path, file.mtime, file.size, mac, encoding, remoteRev(remoteFile ?? {}) || cached?.rev);
       unchanged++;
       continue;
     }
     if (action.type === "delete-local") {
-      await plugin.app.vault.delete(file);
+      await deleteLocalPath(plugin, file.path);
       delete index[fileId];
       removed++;
-      plugin.setStatus(t("syncProgress", { done: counts(), total }));
+      plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
       continue;
     }
     if (action.type === "download") {
@@ -185,18 +322,48 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
         plain,
         mac,
         encoding,
-        mtime: file.stat.mtime,
-        size: file.stat.size,
+        mtime: file.mtime,
+        size: file.size,
         parentRev: action.type === "upload" ? action.parentRev : (remoteRev(remoteFile ?? {}) || cached?.rev || null),
         base: cached ?? null,
         remote: remoteFile,
         renamed: pathDirty,
+        inline: file.inline,
       });
       continue;
     }
     if (action.type === "conflict") {
       if (plain.byteLength > fileLimit(plugin) || (remoteFile && remoteFile.size > fileLimit(plugin))) {
         skippedLarge.push(file.path);
+        continue;
+      }
+      // Settings are not prose, so there is nothing useful to merge or ask
+      // about. The newer side wins; push-only still defers remote content.
+      if (file.config && remoteFile) {
+        const remoteMtime = typeof remoteFile.mtime === "number" ? remoteFile.mtime : 0;
+        if (file.mtime > remoteMtime) {
+          const disposition = planDisposition(pass, "upload");
+          if (disposition === "pending-pull") pendingPull++;
+          else if (disposition === "run") {
+            uploads.push({
+              fileId,
+              path: file.path,
+              plain,
+              mac,
+              encoding,
+              mtime: file.mtime,
+              size: file.size,
+              parentRev: remoteRev(remoteFile) || null,
+              base: cached ?? null,
+              remote: remoteFile,
+              inline: file.inline,
+            });
+          }
+        } else {
+          const disposition = planDisposition(pass, "download");
+          if (disposition === "pending-pull") pendingPull++;
+          else if (disposition === "run") downloads.push({ file: remoteFile, countMiss: true });
+        }
         continue;
       }
       if (planDisposition(pass, "conflict") === "pending-pull") {
@@ -218,7 +385,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
 
   for (const [fileId, cached] of Object.entries(index)) {
     if (seen.has(fileId) || !shouldSync(plugin, cached.path)) continue;
-    if (plugin.app.vault.getAbstractFileByPath(cached.path) instanceof TFile) continue;
+    if (await localFileExists(plugin, cached.path)) continue;
     const remoteFile = remote.get(fileId) ?? null;
     const action = decideSyncAction({
       local: null,
@@ -297,18 +464,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
       const saved = await pullRemote(plugin, ready, item.file, index, enqueue);
       if (saved) downloaded++;
       else if (item.countMiss) unchanged++;
-      plugin.setStatus(t("syncProgress", { done: counts(), total }));
-    });
-  }
-  for (let i = 0; i < uploads.length; i++) {
-    const input = uploads[i];
-    if (!input) continue;
-    tasks.push(async () => {
-      const outcome = await uploadTracked(plugin, ready, index, input, pass === "push");
-      if (outcome === "uploaded") uploaded++;
-      else if (outcome === "deferred") pendingPull++;
-      else uploadConflicts[i] = outcome;
-      plugin.setStatus(t("syncProgress", { done: counts(), total }));
+      plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
     });
   }
   for (let i = 0; i < conflictJobs.length; i++) {
@@ -318,7 +474,69 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
       fetchedConflicts[i] = await pendingConflict(ready, input);
     });
   }
-  await runPool(tasks, clampTransferParallel(plugin.settings.transferParallel), (task) => task());
+
+  const parallel = clampTransferParallel(plugin.settings.transferParallel);
+  const uploadEntries = uploads
+    .map((input, index) => ({ input, index }))
+    .filter((entry) => Boolean(entry.input));
+  const uploadWork = async () => {
+    let uploadError: Error | null = null;
+    for (const batch of chunk(uploadEntries, ready.batchSize)) {
+      const prepared = await runPoolMap(batch, parallel, async (entry) => ({
+        entry,
+        prepared: await prepareUpload(ready, entry.input, () => {
+          uploadProgress++;
+          plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
+        }),
+      }));
+      const outcomes = await ready.client.putObjects(prepared.map((item) => item.prepared.request), parallel);
+      const byFile = new Map(prepared.map((item) => [item.prepared.request.fileId, item]));
+      for (const outcome of outcomes) {
+        const item = byFile.get(outcome.fileId);
+        if (!item) continue;
+        const { input, index: uploadIndex } = item.entry;
+        if ("result" in outcome) {
+          const result = outcome.result;
+          index[input.fileId] = syncedEntry(input.path, input.mtime, input.size, input.mac, input.encoding, result.rev || input.remote?.rev);
+          uploaded++;
+          if (item.prepared.request.commit.historyKind === "delta" && result.historyKind !== "checkpoint" && result.flush?.due && result.rev > 0) {
+            const tip = {
+              rev: result.rev,
+              contentMac: result.contentMac,
+              size: result.size,
+              mtime: result.mtime,
+              encoding: result.encoding,
+            };
+            const checkpoint = await storeCheckpoint(ready, input.fileId, item.prepared.contentCipher, tip);
+            noteCheckpoint(checkpoint, input.fileId, tip);
+          }
+        } else if ("conflict" in outcome) {
+          if (pass === "push") {
+            pendingPull++;
+          } else {
+            uploadConflicts[uploadIndex] = await pendingFromError(
+              ready,
+              input.fileId,
+              input.path,
+              input.plain,
+              input.base,
+              input.encoding,
+              outcome.conflict,
+              0,
+            );
+          }
+        } else {
+          uploadError ??= outcome.error;
+        }
+      }
+      plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
+    }
+    if (uploadError) throw uploadError;
+  };
+  await Promise.all([
+    runPool(tasks, parallel, (task) => task()),
+    uploadWork(),
+  ]);
   for (const item of uploadConflicts) if (item) conflicts.push(item);
   for (const item of fetchedConflicts) if (item) conflicts.push(item);
 
@@ -328,7 +546,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   for (let i = 0; i < conflicts.length; i++) {
     const item = conflicts[i];
     if (!item) continue;
-    plugin.setStatus(t("conflictTitle", { index: i + 1, total: conflicts.length }));
+    plugin.showProgress(t("conflictTitle", { index: i + 1, total: conflicts.length }));
     const policy = conflictPolicyForPass(normalizeSyncMode(plugin.settings.syncMode), pass, plugin.settings.conflictPolicy || "snapshot");
     const choice = policy === "ask" ? await askConflict(plugin.app, conflictView(item, i + 1, conflicts.length)) : (autoChoice(policy, item) ?? await askConflict(plugin.app, conflictView(item, i + 1, conflicts.length)));
     const outcome = await applyConflict(plugin, ready, index, item, choice, device, encoding);
@@ -520,7 +738,7 @@ async function putFile(
     mtime,
     encoding,
     parentRev,
-  }, history);
+  }, history, isInlineObsidianConfigPath(path));
   if (history.historyKind === "delta" && result.historyKind !== "checkpoint" && result.flush?.due && result.rev > 0) {
     const tip = {
       rev: result.rev,
@@ -533,6 +751,61 @@ async function putFile(
     noteCheckpoint(outcome, fileId, tip, history.syncTrigger);
   }
   return result;
+}
+
+interface PreparedUpload {
+  request: BatchUploadRequest;
+  contentCipher: PayloadCipher;
+}
+
+async function prepareUpload(
+  ready: ReadyClient,
+  input: Parameters<typeof uploadTracked>[3],
+  onUploaded: () => void,
+): Promise<PreparedUpload> {
+  const contentCipher = ready.keys
+    ? await sealBytes(ready.keys.encKey, input.plain, bodyAad(input.fileId), true)
+    : { v: 0 as const, raw: bytesToBase64(input.plain) };
+  const history = await historyUpload(ready, input.fileId, input.plain, input.parentRev);
+  const content = JSON.stringify(contentCipher);
+  const bytes = new TextEncoder().encode(content).byteLength;
+  const pathCipher = ready.keys
+    ? await sealBytes(ready.keys.encKey, new TextEncoder().encode(input.path), `path:${input.fileId}`, true)
+    : { v: 0, raw: bytesToBase64(new TextEncoder().encode(input.path)) };
+  const commit: Record<string, unknown> = {
+    vault: ready.vaultName,
+    vaultId: ready.vaultId,
+    pathCipher,
+    pathMac: await fingerprint(ready, new TextEncoder().encode(input.path)),
+    renamed: input.renamed === true,
+    contentCipher,
+    contentMac: input.mac,
+    size: input.size,
+    mtime: input.mtime,
+    encoding: input.encoding,
+    parentRev: input.parentRev,
+    parent_rev: input.parentRev,
+    ...(history.syncTrigger ? { syncTrigger: history.syncTrigger } : {}),
+    ...(typeof history.autoLimit === "number" ? { autoLimit: history.autoLimit } : {}),
+    ...(history.historyKind ? { historyKind: history.historyKind } : {}),
+    ...(history.patchCipher ? { patchCipher: history.patchCipher } : {}),
+    ...(history.historyKind === "checkpoint" && bytes <= 512 * 1024
+      ? { checkpointCipher: contentCipher }
+      : {}),
+  };
+  return {
+    contentCipher,
+    request: {
+      fileId: input.fileId,
+      parentRev: input.parentRev,
+      bytes,
+      sha256: sha256Hex(content),
+      content,
+      commit,
+      inline: input.inline ?? isInlineObsidianConfigPath(input.path),
+      onUploaded,
+    },
+  };
 }
 
 async function historyUpload(
@@ -748,6 +1021,7 @@ async function uploadTracked(
     base: FileIndexEntry | null;
     remote: RemoteFile | null;
     renamed?: boolean;
+    inline?: boolean;
   },
   deferConflict = false,
 ): Promise<"uploaded" | PendingConflict | "deferred"> {
@@ -925,7 +1199,7 @@ async function applyConflict(
     return uploadCurrent(plugin, ready, index, item, parent, encoding);
   }
   if (choice.action === "both" && item.remoteBytes) {
-    const copyPath = conflictCopyPath(plugin.app.vault, item.path, device, new Date());
+    const copyPath = await conflictCopyPath(plugin, item.path, device, new Date());
     await writeVaultFile(plugin.app.vault, copyPath, item.remoteBytes);
     new Notice(t("conflictCopy", { path: copyPath }));
     const parent = item.remote && remoteRev(item.remote) > 0 ? remoteRev(item.remote) : null;
@@ -965,14 +1239,14 @@ async function uploadCurrent(
   parentRev: number | null,
   encoding: Encoding,
 ): Promise<"resolved" | PendingConflict | "unresolved"> {
-  const file = plugin.app.vault.getAbstractFileByPath(item.path);
-  if (!(file instanceof TFile)) return "unresolved";
-  const plain = new Uint8Array(await plugin.app.vault.readBinary(file));
+  const local = await readLocalFile(plugin, item.path);
+  if (!local) return "unresolved";
+  const { plain } = local;
   if (plain.byteLength > fileLimit(plugin)) return "unresolved";
   const mac = await fingerprint(ready, plain);
   try {
-    const result = await putFile(ready, item.fileId, item.path, plain, mac, encoding, file.stat.mtime, parentRev);
-    index[item.fileId] = syncedEntry(item.path, file.stat.mtime, file.stat.size, mac, encoding, result.rev);
+    const result = await putFile(ready, item.fileId, item.path, plain, mac, encoding, local.mtime, parentRev);
+    index[item.fileId] = syncedEntry(item.path, local.mtime, local.size, mac, encoding, result.rev);
     return "resolved";
   } catch (error) {
     if (!(error instanceof SyncConflictError)) throw error;
@@ -999,14 +1273,37 @@ async function uploadFreshPath(
 }
 
 async function deleteVaultPath(plugin: InkwellPlugin, path: string): Promise<void> {
-  const file = plugin.app.vault.getAbstractFileByPath(path);
-  if (file instanceof TFile) await plugin.app.vault.delete(file);
+  await deleteLocalPath(plugin, path);
 }
 
 function fileStat(plugin: InkwellPlugin, path: string, fallbackMtime: number, fallbackSize: number): { mtime: number; size: number } {
   const file = plugin.app.vault.getAbstractFileByPath(path);
   if (file instanceof TFile) return { mtime: file.stat.mtime, size: file.stat.size };
   return { mtime: fallbackMtime, size: fallbackSize };
+}
+
+async function writeConfigFile(vault: Vault, path: string, data: Uint8Array): Promise<void> {
+  const adapter = vault.adapter;
+  const folders = path.split("/");
+  folders.pop();
+  let current = "";
+  for (const folder of folders) {
+    current = current ? `${current}/${folder}` : folder;
+    if (!(await adapter.exists(current))) {
+      try {
+        await adapter.mkdir(current);
+      } catch (error) {
+        if (!(await adapter.exists(current))) throw error;
+      }
+    }
+  }
+  if (await adapter.exists(path)) {
+    const stat = await adapter.stat(path);
+    if (stat && stat.type === "folder") throw new Error(t("folderConflict", { path }));
+  }
+  const copy = new Uint8Array(data.byteLength);
+  copy.set(data);
+  await adapter.writeBinary(path, copy.buffer);
 }
 
 function deviceLabel(): string {
@@ -1022,7 +1319,8 @@ function deviceLabel(): string {
   return (cleaned || "device").slice(0, 40);
 }
 
-function conflictCopyPath(vault: Vault, path: string, device: string, when: Date): string {
+async function conflictCopyPath(plugin: InkwellPlugin, path: string, device: string, when: Date): Promise<string> {
+  const vault = plugin.app.vault;
   const slash = path.lastIndexOf("/");
   const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
   const base = slash >= 0 ? path.slice(slash + 1) : path;
@@ -1034,7 +1332,7 @@ function conflictCopyPath(vault: Vault, path: string, device: string, when: Date
   const label = `Conflicted copy ${device} ${stamp}`;
   let candidate = `${dir}${stem} (${label})${ext}`;
   let n = 2;
-  while (vault.getAbstractFileByPath(candidate)) {
+  while (await localFileExists(plugin, candidate)) {
     candidate = `${dir}${stem} (${label} ${n})${ext}`;
     n++;
   }
@@ -1054,7 +1352,7 @@ async function pullRemote(
   const stored = await ready.client.getObject(remoteFile.fileId, ready.vaultId);
   const path = safeVaultPath(new TextDecoder().decode(
     await openBytes(ready.keys?.encKey ?? null, stored.pathCipher, `path:${remoteFile.fileId}`),
-  ));
+  ), plugin.settings.obsidianConfig, plugin.app.vault.configDir || ".obsidian");
   if (!shouldSync(plugin, path)) return false;
   const data = await openBytes(ready.keys?.encKey ?? null, stored.contentCipher, `body:${remoteFile.fileId}`);
   await enqueue(async () => {
@@ -1079,10 +1377,19 @@ async function pullRemote(
   return true;
 }
 
+export function isPathSyncSelected(plugin: InkwellPlugin, path: string): boolean {
+  return shouldSync(plugin, path);
+}
+
 function shouldSync(plugin: InkwellPlugin, path: string): boolean {
   const normalized = path.replaceAll("\\", "/");
   if (PLUGIN_FILES.has(normalized)) return true;
-  if (!isSyncablePath(normalized)) return false;
+  const configDir = plugin.app.vault.configDir || ".obsidian";
+  if (obsidianConfigCategory(normalized, configDir)) {
+    if (!obsidianConfigEnabled(normalized, plugin.settings.obsidianConfig, configDir)) return false;
+    return !excludedPath(normalized, plugin.settings.excludePatterns ?? []);
+  }
+  if (!isSyncablePath(normalized, plugin.settings.obsidianConfig, configDir)) return false;
   if (excludedPath(normalized, plugin.settings.excludePatterns ?? [])) return false;
   return suffixSelected(normalized, plugin.settings.syncSuffixes, plugin.settings.syncOther, plugin.settings.customSuffixes);
 }
@@ -1147,7 +1454,7 @@ export async function restoreVault(
       const contentCipher = await client.fetchCipher(item.url);
       const path = safeVaultPath(new TextDecoder().decode(
         await openBytes(keys?.encKey ?? null, item.pathCipher, `path:${item.fileId}`),
-      ));
+      ), plugin.settings.obsidianConfig, plugin.app.vault.configDir || ".obsidian", true);
       const data = await openBytes(keys?.encKey ?? null, contentCipher, `body:${item.fileId}`);
       return { item, path, data };
     }, async (loaded) => {
@@ -1211,6 +1518,27 @@ function createSerial(): <T>(fn: () => Promise<T>) => Promise<T> {
     tail = run.then(() => undefined, () => undefined);
     return run;
   };
+}
+
+function chunk<T>(items: T[], size: number): T[][] {
+  const step = Math.max(1, Math.floor(size));
+  const chunks: T[][] = [];
+  for (let index = 0; index < items.length; index += step) chunks.push(items.slice(index, index + step));
+  return chunks;
+}
+
+async function runPoolMap<T, R>(items: T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await worker(items[index]);
+    }
+  }));
+  return results;
 }
 
 async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
@@ -1384,6 +1712,7 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
   vaultName: string;
   vaultId: string;
   syncTrigger: "auto" | "manual";
+  batchSize: number;
   autoLimitFor: (fileId: string) => number;
 }> {
   const token = plugin.settings.apiToken.trim();
@@ -1395,6 +1724,15 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
   }
   await plugin.alignEncryptionWithRemote();
   const host = resolveSyncHost(plugin.settings.host);
+  let batchSize = 100;
+  try {
+    const health = await fetchHealth(host);
+    if (typeof health.batchSize === "number" && health.batchSize > 0) {
+      batchSize = Math.min(200, Math.max(1, Math.floor(health.batchSize)));
+    }
+  } catch {
+    // Older servers do not report a batch size.
+  }
   const keys = plugin.settings.encryptNotes ? await deriveKeys(requireSecret(plugin.settings.secretKey)) : null;
   return {
     host,
@@ -1403,6 +1741,7 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
     vaultName,
     vaultId,
     syncTrigger,
+    batchSize,
     autoLimitFor: (fileId: string) => {
       const override = plugin.settings.versionLimitOverrides[fileId];
       return clampAutoVersionLimit(typeof override === "number" ? override : plugin.settings.autoVersionLimit);
@@ -1761,13 +2100,13 @@ interface NodeFs {
 
 declare function require(moduleName: string): NodeFs;
 
-function safeVaultPath(path: string): string {
+function safeVaultPath(path: string, obsidianConfig?: ObsidianConfigSettings, configDir = ".obsidian", allowDisabledConfig = false): string {
   const normalized = path.replaceAll("\\", "/").replace(/^\/+/, "");
   const parts = normalized.split("/");
   if (!normalized || parts.some((part) => !part || part === "." || part === "..")) {
     throw new Error(t("badBackupPath"));
   }
-  if (!isSyncablePath(normalized)) throw new Error(t("blockedPath", { path: normalized }));
+  if (!isSyncablePath(normalized, obsidianConfig, configDir, allowDisabledConfig)) throw new Error(t("blockedPath", { path: normalized }));
   return normalized;
 }
 
@@ -1784,6 +2123,11 @@ function stampMtime(plugin: InkwellPlugin, path: string, mtime: number): void {
 }
 
 async function writeVaultFile(vault: Vault, path: string, data: Uint8Array): Promise<void> {
+  const configDir = vault.configDir || ".obsidian";
+  if (isConfigDirPath(path, configDir)) {
+    await writeConfigFile(vault, path, data);
+    return;
+  }
   const folders = path.split("/");
   folders.pop();
   let current = "";

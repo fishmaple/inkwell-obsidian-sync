@@ -5,14 +5,20 @@ export function excludedPath(path: string, patterns: string[]): boolean {
     const pattern = raw.trim();
     if (!pattern || pattern.startsWith("#")) continue;
     const folder = pattern.endsWith("/");
-    const body = pattern.replace(/\/+$/, "");
+    const body = pattern.replace(/^\/+/, "").replace(/\/+$/, "");
     if (!body) continue;
     if (folder) {
       if (norm === body || norm.startsWith(`${body}/`)) return true;
       continue;
     }
-    if (globMatch(norm, body) || globMatch(base, body)) return true;
-    if (!body.includes("/") && norm.split("/").some((part) => globMatch(part, body))) return true;
+    if (body.includes("*") || body.includes("?")) {
+      if (globMatch(norm, body) || globMatch(base, body)) return true;
+      if (!body.includes("/") && norm.split("/").some((part) => globMatch(part, body))) return true;
+      continue;
+    }
+    // A plain word is a keyword: any file or folder containing it is excluded.
+    const needle = body.toLowerCase();
+    if (norm.toLowerCase().includes(needle)) return true;
   }
   return false;
 }

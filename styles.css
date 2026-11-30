@@ -58,14 +58,93 @@
 .inkwell-check {
   display: flex;
   gap: 8px;
-  align-items: flex-start;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+
+.inkwell-check input {
+  flex: none;
+  margin: 0;
+}
+
+.inkwell-config-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+  row-gap: 2px;
+  align-items: start;
+  margin: 8px 0 12px;
+}
+
+.inkwell-config-row input {
+  grid-column: 1;
+  grid-row: 1;
+  margin-top: 2px;
+}
+
+.inkwell-config-row > .inkwell-config-name {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.inkwell-config-row > .inkwell-status-line {
+  grid-column: 2;
+  grid-row: 2;
+  margin: 0;
+  padding: 0;
 }
 
 .inkwell-suffixes {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 14px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 8px 12px;
   margin-bottom: 8px;
+}
+
+.inkwell-suffixes .inkwell-check {
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.inkwell-suffixes .inkwell-check input {
+  flex: none;
+  margin: 0;
+}
+
+.inkwell-suffixes.inkwell-custom-suffixes {
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+}
+
+.inkwell-custom-suffixes .inkwell-suffix-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 2px;
+  border-radius: 5px;
+}
+
+.inkwell-custom-suffixes .inkwell-suffix-item > .inkwell-check {
+  min-width: 0;
+  padding: 0;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.inkwell-custom-suffixes .inkwell-suffix-item > .inkwell-check input {
+  flex: none;
+  margin: 0;
+}
+
+.inkwell-custom-suffixes .inkwell-suffix-item > button {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .inkwell-conflict-modal {
@@ -166,4 +245,173 @@
   .inkwell-conflict-columns {
     grid-template-columns: 1fr;
   }
+}
+
+.inkwell-exclude-list {
+  margin: 6px 0 16px;
+}
+
+.inkwell-exclude-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 6px 0;
+}
+
+.inkwell-exclude-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.inkwell-exclude-row button {
+  flex: none;
+}
+
+.inkwell-sync-title {
+  font-size: 17px;
+}
+
+.inkwell-sync-modal {
+  line-height: 1.45;
+  padding: 12px 26px 26px;
+}
+
+.inkwell-sync-modal h3 {
+  font-size: 14px;
+  margin: 14px 0 4px;
+}
+
+.inkwell-sync-modal p {
+  font-size: 13px;
+  line-height: 1.45;
+  margin: 4px 0;
+}
+
+.inkwell-sync-modal .setting-item-name {
+  font-size: 14px;
+}
+
+.inkwell-sync-modal .setting-item-description {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.nav-file-title.inkwell-not-synced::after {
+  content: attr(data-inkwell-sync-label);
+  margin-left: auto;
+  padding: 0 4px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 4px;
+  color: var(--text-faint);
+  font-size: 9px;
+  line-height: 1.6;
+  flex: none;
+}
+
+.tooltip .inkwell-sync-tooltip {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+  opacity: 0.78;
+}
+
+.inkwell-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 14px 0 4px;
+}
+
+.inkwell-group-head h3 {
+  margin: 0;
+}
+
+.inkwell-select-all {
+  height: auto;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.inkwell-live-modal {
+  position: relative;
+}
+
+.inkwell-live-modal .modal-close-button {
+  display: none;
+}
+
+.inkwell-modal-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  width: 28px;
+  height: 28px;
+  padding: 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+}
+
+.inkwell-modal-close:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.inkwell-modal-close svg {
+  width: 16px;
+  height: 16px;
+}
+
+.inkwell-exclude-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+
+.inkwell-exclude-add select,
+.inkwell-exclude-add input {
+  flex: 1;
+  min-width: 0;
+}
+
+.inkwell-exclude-add button {
+  flex: none;
+}
+
+.inkwell-exclude-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 6px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--background-secondary);
+}
+
+.inkwell-exclude-item-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inkwell-exclude-remove {
+  flex: none;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 6px;
+  background: var(--background-modifier-error);
+  box-shadow: none;
+  color: var(--text-error);
+}
+
+.inkwell-exclude-remove:hover {
+  background: var(--background-modifier-error-hover);
 }

@@ -8,13 +8,15 @@ import { offerGitignore } from "./gitignore-prompt";
 import { t } from "./i18n";
 import { openLocal, sealLocal } from "./local-secret";
 import { applySharedConfig, readSharedConfig, shouldAdoptSharedLogin, vaultHasLogin, writeSharedConfig } from "./shared-config";
+import { resolveStoredServerChoice, type ServerKind } from "./server-mode";
 import { promptBind } from "./bind-prompt";
 import { hasActiveBinding } from "./binding";
 import { allSuffixes } from "./file-kinds";
+import { DEFAULT_OBSIDIAN_CONFIG, normalizeObsidianConfig, type ObsidianConfigSettings } from "./obsidian-config";
 import { FileHistoryModal } from "./history";
 import { InkwellSettingTab } from "./settings";
 import { formatLiveStatus, normalizeSyncMode, passForPull, passForSync, shouldNoticePendingPull, showsPullCommand, statusBarActivatesPull, type SyncMode } from "./sync-mode";
-import { RestoreModal, clampTransferParallel, isSyncablePath, propagatePlugin, pushVault, restoreVault, type RestoreMode } from "./sync";
+import { RestoreModal, clampTransferParallel, isPathSyncSelected, isSyncablePath, propagatePlugin, pushVault, restoreVault, type RestoreMode } from "./sync";
 
 export interface FileIndexEntry {
   path: string;
@@ -37,7 +39,15 @@ export interface VaultBinding {
 
 export interface SyncSettings {
   host: string;
+  /** Which login path the user chose. Empty means no choice has been made yet. */
+  serverKind: ServerKind;
+  /** Saved address while the Business server is selected, so switching back restores it. */
+  selfHostedHost: string;
+  /** Use the shared login file across vaults, and write this vault's login into it. */
+  sharedConfig: boolean;
   accountId: string;
+  /** Pairing code shown as this vault's account identity. */
+  loginCode: string;
   displayName: string;
   apiToken: string;
   secretKey: string;
@@ -78,6 +88,8 @@ export interface SyncSettings {
   syncSuffixes: string[];
   customSuffixes: string[];
   syncOther: boolean;
+  /** Selected Obsidian config-folder categories. Small files are stored inline. */
+  obsidianConfig: ObsidianConfigSettings;
   lastSyncAt: number | null;
   lastSyncSummary: string;
   gitignorePrompted: boolean;
@@ -88,7 +100,11 @@ export interface SyncSettings {
 
 const DEFAULT_SETTINGS: SyncSettings = {
   host: "",
+  serverKind: "business",
+  selfHostedHost: "",
+  sharedConfig: true,
   accountId: "",
+  loginCode: "",
   displayName: "",
   apiToken: "",
   secretKey: "",
@@ -105,7 +121,7 @@ const DEFAULT_SETTINGS: SyncSettings = {
   autoSyncSeconds: 30,
   transferParallel: 10,
   excludePatterns: [],
-  maxFileBytes: 32 * 1024 * 1024,
+  maxFileBytes: 16 * 1024 * 1024,
   vaultMaxFiles: 0,
   vaultMaxBytes: 0,
   trashDays: 30,
@@ -117,6 +133,7 @@ const DEFAULT_SETTINGS: SyncSettings = {
   syncSuffixes: allSuffixes(),
   customSuffixes: [],
   syncOther: true,
+  obsidianConfig: { ...DEFAULT_OBSIDIAN_CONFIG },
   lastSyncAt: null,
   lastSyncSummary: "",
   gitignorePrompted: false,
@@ -127,6 +144,8 @@ const DEFAULT_SETTINGS: SyncSettings = {
 export default class InkwellPlugin extends Plugin {
   settings: SyncSettings = structuredClone(DEFAULT_SETTINGS);
   onStatus?: (text: string) => void;
+  private progressNotice: Notice | null = null;
+  private progressAt = 0;
   private syncing = false;
   private pending = false;
   private pendingPull = false;
@@ -135,6 +154,7 @@ export default class InkwellPlugin extends Plugin {
   private statusBar: HTMLElement | null = null;
   private ribbonEl: HTMLElement | null = null;
   private dirtyPaths = new Set<string>();
+  private tooltipTimer: number | null = null;
   private pendingLogin: { host: string; state: string; expiresAt: number } | null = null;
   onAccountFilled?: (accountId: string) => void;
   onSyncMeta?: () => void;
@@ -211,7 +231,7 @@ export default class InkwellPlugin extends Plugin {
           break;
         }
         this.dirtyPaths.delete(oldPath);
-        if (isSyncablePath(file.path)) this.dirtyPaths.add(file.path);
+        if (isSyncablePath(file.path, this.settings.obsidianConfig)) this.dirtyPaths.add(file.path);
         void this.saveSettings();
       }
       this.refreshLiveStatus();
@@ -219,9 +239,36 @@ export default class InkwellPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on("file-open", () => this.refreshLiveStatus()));
     this.registerEvent(this.app.workspace.on("editor-change", () => {
       const file = this.app.workspace.getActiveFile();
-      if (file && isSyncablePath(file.path)) this.dirtyPaths.add(file.path);
+      if (file && isSyncablePath(file.path, this.settings.obsidianConfig)) this.dirtyPaths.add(file.path);
       this.refreshLiveStatus();
     }));
+    this.registerInterval(window.setInterval(() => this.decorateExplorer(), 1500));
+    this.app.workspace.onLayoutReady(() => this.decorateExplorer());
+    this.registerDomEvent(this.app.workspace.containerEl, "pointerover", (event) => {
+      const title = (event.target as HTMLElement | null)?.closest<HTMLElement>(".nav-file-title[data-path]");
+      if (title?.dataset.path) this.queueSyncTooltip(title.dataset.path);
+    });
+    this.registerDomEvent(this.app.workspace.containerEl, "pointerout", (event) => {
+      const title = (event.target as HTMLElement | null)?.closest<HTMLElement>(".nav-file-title[data-path]");
+      if (!title) return;
+      const next = event.relatedTarget;
+      if (next instanceof Node && title.contains(next)) return;
+      this.cancelSyncTooltip();
+    });
+    const tooltipObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of Array.from(record.addedNodes)) {
+          if (!(node instanceof HTMLElement)) continue;
+          const tooltip = node.classList.contains("tooltip") ? node : node.querySelector<HTMLElement>(".tooltip");
+          if (!tooltip) continue;
+          const hovered = document.querySelector<HTMLElement>(".nav-file-title:hover");
+          if (hovered?.dataset.path) this.augmentSyncTooltip(hovered.dataset.path);
+          return;
+        }
+      }
+    });
+    tooltipObserver.observe(document.body, { childList: true });
+    this.register(() => tooltipObserver.disconnect());
     this.register(() => {
       this.loginToken++;
       this.stopTimer?.();
@@ -294,6 +341,7 @@ export default class InkwellPlugin extends Plugin {
       ? storedSuffixes.filter((item): item is string => typeof item === "string" && allowed.has(item))
       : allSuffixes();
     if (typeof rest.syncOther !== "boolean") this.settings.syncOther = true;
+    this.settings.obsidianConfig = normalizeObsidianConfig(rest.obsidianConfig);
     this.settings.index ??= {};
     const storedCursor = rest.changeCursor;
     this.settings.changeCursor = typeof storedCursor === "number" && Number.isSafeInteger(storedCursor) && storedCursor >= 0
@@ -301,23 +349,36 @@ export default class InkwellPlugin extends Plugin {
       : null;
     this.settings.boundVaultId = typeof rest.boundVaultId === "string" ? rest.boundVaultId : "";
     this.settings.vaultBindings = normalizeBindings(rest.vaultBindings);
+    this.settings.sharedConfig = rest.sharedConfig !== false;
     const shared = readSharedConfig();
     applySharedConfig(this.settings, shared.config, {
-      applyLogin: shouldAdoptSharedLogin({
+      applyHost: this.settings.sharedConfig,
+      applyLogin: this.settings.sharedConfig && shouldAdoptSharedLogin({
         hasLogin: vaultHasLogin(this.settings),
         skipSharedLogin: this.settings.skipSharedLogin,
         storedHadLoginField,
       }),
     });
+    const beforeHost = this.settings.host;
+    const serverChoice = resolveStoredServerChoice({
+      host: this.settings.host,
+      serverKind: rest.serverKind,
+      selfHostedHost: this.settings.selfHostedHost,
+      hasLogin: Boolean(this.settings.apiToken.trim()),
+    });
+    this.settings.host = serverChoice.host;
+    this.settings.serverKind = serverChoice.serverKind;
+    this.settings.selfHostedHost = serverChoice.selfHostedHost;
+    const migratedHost = beforeHost !== this.settings.host;
     if (this.settings.boundVault && this.settings.accountId && !this.settings.boundAccountId) {
       this.settings.boundAccountId = this.settings.accountId;
     }
     if (!hasActiveBinding(this.settings)) this.settings.encryptNotes = false;
-    if (legacyPlain || shared.hadPlaintext) await this.saveSettings();
+    if (legacyPlain || shared.hadPlaintext || migratedHost) await this.saveSettings();
   }
 
   async saveSettings(): Promise<void> {
-    writeSharedConfig(this.settings, "seed");
+    if (this.settings.sharedConfig) writeSharedConfig(this.settings, "replace");
     const { secretKey, apiToken, ...rest } = this.settings;
     await this.saveData({
       ...rest,
@@ -370,13 +431,16 @@ export default class InkwellPlugin extends Plugin {
     this.refreshRibbon();
   }
 
-  setLogin(accountId: string, apiToken: string, displayName = ""): void {
+  setLogin(accountId: string, apiToken: string, displayName = "", loginCode = ""): void {
     this.settings.skipSharedLogin = !accountId.trim() && !apiToken.trim();
     const previous = this.settings.accountId;
     if (previous && previous !== accountId) this.rememberBinding(previous);
     this.settings.accountId = accountId;
     this.settings.apiToken = apiToken;
     this.settings.displayName = displayName || (accountId === previous ? this.settings.displayName : "");
+    if (!accountId.trim()) this.settings.loginCode = "";
+    else if (loginCode) this.settings.loginCode = loginCode;
+    else if (accountId !== previous) this.settings.loginCode = "";
     const saved = this.settings.vaultBindings[accountId];
     if (saved?.vaultId) {
       if (saved.vaultId !== this.settings.boundVaultId) this.clearFileIndex();
@@ -528,6 +592,24 @@ export default class InkwellPlugin extends Plugin {
    * `settings` updates the settings line and leaves the status bar alone, so a
    * finished summary cannot cover the pending-pull cue.
    */
+  showProgress(text: string): void {
+    const now = Date.now();
+    if (!this.progressNotice) {
+      this.progressNotice = new Notice(text, 0);
+      this.progressAt = now;
+      return;
+    }
+    if (now - this.progressAt < 100) return;
+    this.progressAt = now;
+    this.progressNotice.noticeEl.textContent = text;
+  }
+
+  hideProgress(): void {
+    this.progressNotice?.hide();
+    this.progressNotice = null;
+    this.progressAt = 0;
+  }
+
   setStatus(text: string, target: "all" | "settings" = "all"): void {
     if (target === "all") {
       const short = text.length > 80 ? `${text.slice(0, 80)}…` : text;
@@ -539,7 +621,6 @@ export default class InkwellPlugin extends Plugin {
 
   /** Write this vault's login over the shared file. Does nothing when logged out. */
   publishSharedLogin(): boolean {
-    if (!vaultHasLogin(this.settings)) return false;
     return writeSharedConfig(this.settings, "replace");
   }
 
@@ -548,11 +629,79 @@ export default class InkwellPlugin extends Plugin {
     if (vaultHasLogin(this.settings)) return false;
     const shared = readSharedConfig().config;
     if (!shared || !vaultHasLogin(shared)) return false;
-    if (!this.settings.host.trim() && shared.host?.trim()) this.settings.host = shared.host;
+    if (shared.host?.trim()) this.settings.host = shared.host;
     if (!this.settings.accessToken.trim() && shared.accessToken) this.settings.accessToken = shared.accessToken;
     if (!this.settings.secretKey && shared.secretKey) this.setSecret(shared.secretKey);
-    this.setLogin(shared.accountId ?? "", shared.apiToken ?? "", shared.displayName ?? "");
+    this.setLogin(shared.accountId ?? "", shared.apiToken ?? "", shared.displayName ?? "", shared.loginCode ?? "");
     return true;
+  }
+
+  private queueSyncTooltip(path: string): void {
+    this.cancelSyncTooltip();
+    this.tooltipTimer = window.setTimeout(() => {
+      this.tooltipTimer = null;
+      this.augmentSyncTooltip(path);
+    }, 1100);
+  }
+
+  private cancelSyncTooltip(): void {
+    if (this.tooltipTimer !== null) {
+      window.clearTimeout(this.tooltipTimer);
+      this.tooltipTimer = null;
+    }
+  }
+
+  private augmentSyncTooltip(path: string): void {
+    const hovered = document.querySelector<HTMLElement>(".nav-file-title:hover");
+    if (hovered?.dataset.path !== path) return;
+    const tooltip = document.querySelector<HTMLElement>(".tooltip");
+    if (!tooltip || !tooltip.isConnected || tooltip.querySelector(".inkwell-sync-tooltip")) return;
+    const line = document.createElement("div");
+    line.className = "inkwell-sync-tooltip";
+    line.textContent = this.syncTooltipText(path);
+    tooltip.appendChild(line);
+    tooltip.style.width = "";
+    tooltip.style.height = "";
+  }
+
+  private syncTooltipText(path: string): string {
+    const entry = Object.values(this.settings.index).find((item) => item.path === path);
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      return entry?.syncedAt
+        ? t("tooltipSyncedAt", { time: formatTooltipStamp(entry.syncedAt) })
+        : t("tooltipPending");
+    }
+    if (!isPathSyncSelected(this, path)) return t("tooltipNotSelected");
+    if (file.stat.size > clampMaxFileBytes(this.settings.maxFileBytes)) return t("tooltipTooLarge");
+    if (entry?.syncedAt && !this.isPending(path, file.stat.mtime, file.stat.size, entry)) {
+      return t("tooltipSyncedAt", { time: formatTooltipStamp(entry.syncedAt) });
+    }
+    if (!this.settings.apiToken.trim() || !this.settings.accountId.trim()) return t("tooltipNotLoggedIn");
+    if (!this.settings.boundVault.trim() || !this.settings.boundVaultId.trim() || this.settings.boundAccountId !== this.settings.accountId) {
+      return t("tooltipNotBound");
+    }
+    return t("tooltipPending");
+  }
+
+  private decorateExplorer(): void {
+    const maxBytes = clampMaxFileBytes(this.settings.maxFileBytes);
+    const titles = this.app.workspace.containerEl.querySelectorAll<HTMLElement>(".nav-file-title[data-path]");
+    for (const title of Array.from(titles)) {
+      const path = title.dataset.path ?? "";
+      const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
+      const skipped = file instanceof TFile
+        && (!isPathSyncSelected(this, path) || file.stat.size > maxBytes);
+      if (skipped) {
+        title.addClass("inkwell-not-synced");
+        if (title.getAttribute("data-inkwell-sync-label") !== t("notSyncedBadge")) {
+          title.setAttribute("data-inkwell-sync-label", t("notSyncedBadge"));
+        }
+      } else if (title.hasClass("inkwell-not-synced")) {
+        title.removeClass("inkwell-not-synced");
+        title.removeAttribute("data-inkwell-sync-label");
+      }
+    }
   }
 
   refreshLiveStatus(): void {
@@ -561,7 +710,7 @@ export default class InkwellPlugin extends Plugin {
     for (const entry of Object.values(this.settings.index)) {
       if (entry.path) byPath.set(entry.path, entry);
     }
-    const files = this.app.vault.getFiles().filter((file) => isSyncablePath(file.path));
+    const files = this.app.vault.getFiles().filter((file) => isSyncablePath(file.path, this.settings.obsidianConfig));
     let pending = 0;
     let synced = 0;
     for (const file of files) {
@@ -570,7 +719,7 @@ export default class InkwellPlugin extends Plugin {
     }
     const active = this.app.workspace.getActiveFile();
     let current = "";
-    if (active && isSyncablePath(active.path)) {
+    if (active && isSyncablePath(active.path, this.settings.obsidianConfig)) {
       const entry = byPath.get(active.path);
       if (this.isPending(active.path, active.stat.mtime, active.stat.size, entry)) {
         current = ` · ${t("thisPending")}`;
@@ -662,12 +811,23 @@ export default class InkwellPlugin extends Plugin {
         await this.saveSettings();
       }
       const message = error instanceof Error ? error.message : t("syncFailed");
-      this.settings.lastSyncSummary = message;
-      await this.saveSettings();
-      this.setStatus(message);
-      if (manual) new Notice(message);
+      if (/remote vault does not exist|vault does not exist/i.test(message)) {
+        const accountId = this.settings.accountId;
+        if (accountId) delete this.settings.vaultBindings[accountId];
+        this.clearBinding();
+        this.clearFileIndex();
+        await this.saveSettings();
+        this.refreshRibbon();
+        this.setStatus(t("notSynced"), "settings");
+        new Notice(t("remoteVaultMissing"), 10000);
+        if (manual) promptBind(this);
+        return false;
+      }
+      this.setStatus(this.settings.lastSyncSummary || t("notSynced"), "settings");
+      new Notice(message, 8000);
       return false;
     } finally {
+      this.hideProgress();
       this.syncing = false;
       this.refreshLiveStatus();
       this.followQueued();
@@ -748,6 +908,12 @@ function normalizeBindings(value: unknown): Record<string, VaultBinding> {
 export function clampAutoSyncSeconds(seconds: number): number {
   if (!Number.isFinite(seconds)) return 30;
   return Math.min(86400, Math.max(30, Math.floor(seconds)));
+}
+
+function formatTooltipStamp(ms: number): string {
+  const date = new Date(ms);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function formatStamp(ms: number): string {

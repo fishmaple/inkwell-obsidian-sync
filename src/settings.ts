@@ -1,11 +1,12 @@
-import { Modal, Notice, PluginSettingTab, Setting, type App } from "obsidian";
-import { bytesToBase64Url, randomBytes, randomSecret } from "../shared/src/codec";
-import { PUBLIC_SERVER_HOST, type VaultStat } from "../shared/src/protocol";
-import { SyncClient, fetchBootstrap, fetchHealth, openExternal, resolveSyncHost } from "./client";
+import { Modal, Notice, PluginSettingTab, Setting, setIcon, type App } from "obsidian";
+import { randomSecret } from "../shared/src/codec";
+import type { VaultStat } from "../shared/src/protocol";
+import { DuplicateVaultError, SyncClient, fetchHealth, openExternal, resolveSyncHost } from "./client";
+import { BUSINESS_SERVER_HOST, OFFICIAL_WEBSITE, OPEN_SOURCE_REPO, hostForServerKind, type ServerKind } from "./server-mode";
 import { t } from "./i18n";
 import { canSealSecrets } from "./local-secret";
 import { isDesktopApp } from "./obsidian-dir";
-import { readSharedConfig, sharedConfigProblem, sharedLoginKind } from "./shared-config";
+import { readSharedConfig, sharedConfigProblem, vaultHasLogin } from "./shared-config";
 import { promptBind } from "./bind-prompt";
 import { wipePlaintextHistory } from "./history";
 import { clampAutoVersionLimit } from "../shared/src/history";
@@ -14,16 +15,14 @@ import { hasActiveBinding } from "./binding";
 import { TrashModal } from "./trash";
 import { clampMaxFileBytes, clampNonNegative, clampTrashDays } from "./limits";
 import { FILE_GROUPS, isKnownSuffix, normalizeSuffix } from "./file-kinds";
+import { DEFAULT_OBSIDIAN_CONFIG, type ObsidianConfigCategory, type ObsidianConfigSettings } from "./obsidian-config";
 import type InkwellPlugin from "./main";
 
 export class InkwellSettingTab extends PluginSettingTab {
   private keyInput: HTMLInputElement | null = null;
   private statusEl: HTMLElement | null = null;
-  private loginId = "";
-  private loginPassword = "";
+  private loginKey = "";
   private pairingCode = "";
-  private currentPassword = "";
-  private nextPassword = "";
 
   constructor(private readonly plugin: InkwellPlugin) {
     super(plugin.app, plugin);
@@ -33,103 +32,101 @@ export class InkwellSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     containerEl.createEl("h2", { text: t("title") });
-    containerEl.createEl("p", { text: t("intro"), cls: "inkwell-status-line" });
     if (!canSealSecrets()) containerEl.createEl("p", { text: t("secretsPlain"), cls: "inkwell-status-line" });
     if (sharedConfigProblem()) containerEl.createEl("p", { text: t("sharedMissing"), cls: "inkwell-status-line" });
 
-    const host = new Setting(containerEl)
-      .setName(t("host"))
-      .setDesc(t("hostDesc", { host: PUBLIC_SERVER_HOST }));
-    host.nameEl.createSpan({ text: " *", cls: "inkwell-star" });
-    host.addText((text) => {
-      text.setPlaceholder(PUBLIC_SERVER_HOST)
-        .setValue(this.plugin.settings.host)
-        .onChange(async (value) => {
-          this.plugin.settings.host = value.trim();
-          await this.plugin.saveSettings();
-        });
-      host.addButton((button) => {
-        button.setButtonText(t("resetHost")).onClick(async () => {
-          this.plugin.settings.host = "";
-          text.setValue("");
-          await this.plugin.saveSettings();
-        });
+    const loggedIn = Boolean(this.plugin.settings.apiToken.trim());
+    const kind = this.plugin.settings.serverKind;
+
+    this.renderSharedConfig(containerEl);
+
+    const modeSetting = new Setting(containerEl).setName(t("serverMode"));
+    if (kind === "self_hosted") {
+      modeSetting.setDesc(t("serverModeOpenSourceDesc"));
+      const link = modeSetting.descEl.createEl("a", { text: t("githubLink"), href: OPEN_SOURCE_REPO });
+      link.onclick = (event) => {
+        event.preventDefault();
+        openExternal(OPEN_SOURCE_REPO);
+      };
+    } else {
+      modeSetting.setDesc(t("serverModeBusinessDesc"));
+    }
+    modeSetting.addDropdown((drop) => {
+      drop.addOption("business", t("serverModeBusiness"));
+      drop.addOption("self_hosted", t("serverModeSelfHosted"));
+      drop.setValue(kind === "self_hosted" ? "self_hosted" : "business");
+      drop.onChange(async (value) => {
+        const next: ServerKind = value === "self_hosted" ? "self_hosted" : "business";
+        const previousHost = this.plugin.settings.host.trim();
+        if (next === "business" && previousHost) {
+          this.plugin.settings.selfHostedHost = previousHost;
+        }
+        const nextHost = next === "business" ? BUSINESS_SERVER_HOST : hostForServerKind(next, this.plugin.settings.selfHostedHost);
+        if (nextHost !== previousHost) this.clearLoginForHostChange();
+        this.plugin.settings.serverKind = next;
+        this.plugin.settings.host = nextHost;
+        await this.plugin.saveSettings();
+        this.display();
       });
     });
 
-    new Setting(containerEl)
-      .setName(t("accessToken"))
-      .setDesc(t("accessTokenDesc"))
-      .addText((text) => {
-        text.inputEl.type = "password";
-        text.setPlaceholder(t("accessToken"))
-          .setValue(this.plugin.settings.accessToken)
+    if (kind === "business") {
+      const business = new Setting(containerEl)
+        .setName(t("businessServer"))
+        .setDesc(t("businessServerDesc", { host: BUSINESS_SERVER_HOST }));
+      if (!loggedIn) {
+        business.addButton((button) => {
+          button.setButtonText(t("businessLogin")).setCta().onClick(() => {
+            void this.loginBusiness();
+          });
+        });
+      }
+    } else if (kind === "self_hosted") {
+      const host = new Setting(containerEl)
+        .setName(t("host"))
+        .setDesc(t("hostDesc"));
+      host.nameEl.createSpan({ text: " *", cls: "inkwell-star" });
+      host.addText((text) => {
+        text.setPlaceholder("https://sync.example.com")
+          .setValue(this.plugin.settings.host)
           .onChange(async (value) => {
-            this.plugin.settings.accessToken = value.trim();
+            this.plugin.settings.host = value.trim();
+            this.plugin.settings.selfHostedHost = this.plugin.settings.host;
             await this.plugin.saveSettings();
           });
       });
+      host.addButton((button) => {
+        button.setButtonText(t("checkServer")).onClick(() => { void this.checkServer(); });
+      });
+      host.addButton((button) => {
+        button.setButtonText(t("openInBrowser")).onClick(() => { this.openServerInBrowser(); });
+      });
+    }
 
-    const loggedIn = Boolean(this.plugin.settings.apiToken.trim());
     const account = new Setting(containerEl).setName(t("account"));
     account.descEl.addClass("inkwell-account");
     if (!loggedIn) {
       account.setDesc(t("notLoggedIn"));
-      new Setting(containerEl).setName(t("loginId")).addText((text) => {
-        text.setValue(this.loginId).onChange((value) => { this.loginId = value.trim(); });
-      });
-      new Setting(containerEl).setName(t("loginPassword")).addText((text) => {
-        text.inputEl.type = "password";
-        text.setValue(this.loginPassword).onChange((value) => { this.loginPassword = value; });
-      });
       account.addButton((button) => {
         button.setButtonText(t("login")).setCta().onClick(() => {
-          void this.login();
+          if (kind === "business") {
+            new Notice(t("businessComingSoon"));
+            return;
+          }
+          new LoginModal(this.app, this.plugin, () => this.display()).open();
         });
       });
-      containerEl.createEl("p", { text: t("loginDesc"), cls: "inkwell-status-line" });
-      new Setting(containerEl)
-        .setName(t("pairingCode"))
-        .setDesc(t("pairingCodeDesc"))
-        .addText((text) => {
-          text.setPlaceholder("XXXX-XXXX")
-            .setValue(this.pairingCode)
-            .onChange((value) => { this.pairingCode = value.trim(); });
-        })
-        .addButton((button) => {
-          button.setButtonText(t("pairingLogin")).onClick(() => {
-            void this.redeemPairing();
-          });
-        });
     } else {
       account.setDesc("");
-      account.descEl.createDiv({ text: t("accountNameLine", { name: this.plugin.settings.displayName || this.plugin.settings.accountId }) });
+      const shown = this.plugin.settings.loginCode || t("accountCodeMissing");
+      account.descEl.createDiv({ text: t("accountCodeLine", { code: shown }) });
       account.addButton((button) => {
         button.setButtonText(t("logout")).onClick(() => {
           this.confirmLogout();
         });
       });
-      new Setting(containerEl).setName(t("changePassword")).addText((text) => {
-        text.inputEl.type = "password";
-        text.setPlaceholder(t("currentPassword")).onChange((value) => { this.currentPassword = value; });
-      }).addText((text) => {
-        text.inputEl.type = "password";
-        text.setPlaceholder(t("nextPassword")).onChange((value) => { this.nextPassword = value; });
-      }).addButton((button) => {
-        button.setButtonText(t("changePassword")).onClick(() => { void this.changePassword(); });
-      });
       void this.refreshProfile();
     }
-    this.renderSharedLogin(containerEl);
-
-    new Setting(containerEl)
-      .setName(t("openSite"))
-      .setDesc(t("openSiteDesc"))
-      .addButton((button) => {
-        button.setButtonText(t("openSite")).onClick(() => {
-          void this.openSite();
-        });
-      });
 
     const encrypt = new Setting(containerEl)
       .setName(t("encrypt"))
@@ -207,12 +204,14 @@ export class InkwellSettingTab extends PluginSettingTab {
       });
     });
 
+    containerEl.createEl("h3", { text: t("syncBehavior") });
+
     new Setting(containerEl)
-      .setName(t("syncTypes"))
-      .setDesc(t("syncTypesDesc"))
+      .setName(t("syncSettings"))
+      .setDesc(t("syncSettingsDesc"))
       .addButton((button) => {
-        button.setButtonText(t("syncTypes")).onClick(() => {
-          new SyncTypesModal(this.app, this.plugin, () => this.display()).open();
+        button.setButtonText(t("syncSettings")).onClick(() => {
+          new SyncSettingsModal(this.app, this.plugin, () => this.display()).open();
         });
       });
 
@@ -259,64 +258,6 @@ export class InkwellSettingTab extends PluginSettingTab {
         });
       });
 
-    const autoSync = new Setting(containerEl)
-      .setName(t("autoSync"))
-      .setDesc(autoSyncText(this.plugin))
-      .addToggle((toggle) => {
-        toggle.setValue(this.plugin.settings.autoSync).onChange(async (value) => {
-          this.plugin.settings.autoSync = value;
-          await this.plugin.saveSettings();
-          this.plugin.reschedule();
-        });
-      })
-      .addText((text) => {
-        text.setPlaceholder("30")
-          .setValue(String(this.plugin.settings.autoSyncSeconds));
-        const apply = async (value: string, snap: boolean) => {
-          const raw = Number(value.trim());
-          if (!Number.isFinite(raw) || !Number.isInteger(raw)) return;
-          if (!snap && (raw < 30 || raw > 86400)) return;
-          const seconds = Math.min(86400, Math.max(30, Math.floor(raw)));
-          if (snap && String(seconds) !== value.trim()) {
-            text.setValue(String(seconds));
-            if (raw < 30) new Notice(t("autoSyncMin", { n: seconds }));
-          }
-          if (seconds === this.plugin.settings.autoSyncSeconds) return;
-          this.plugin.settings.autoSyncSeconds = seconds;
-          await this.plugin.saveSettings();
-          this.plugin.reschedule();
-        };
-        text.onChange((value) => { void apply(value, false); });
-        text.inputEl.addEventListener("change", () => { void apply(text.getValue(), true); });
-      });
-    this.plugin.onSyncMeta = () => {
-      autoSync.setDesc(autoSyncText(this.plugin));
-    };
-
-    new Setting(containerEl)
-      .setName(t("transferParallel"))
-      .setDesc(t("transferParallelDesc"))
-      .addText((text) => {
-        text.setPlaceholder("10")
-          .setValue(String(this.plugin.settings.transferParallel));
-        const apply = async (value: string, snap: boolean) => {
-          const raw = Number(value.trim());
-          if (!Number.isFinite(raw) || !Number.isInteger(raw)) return;
-          if (!snap && (raw < 1 || raw > 20)) return;
-          const slots = clampTransferParallel(raw);
-          if (snap && String(slots) !== value.trim()) {
-            text.setValue(String(slots));
-            if (raw > 20) new Notice(t("transferParallelMax", { n: slots }));
-            else if (raw < 1) new Notice(t("transferParallelMin", { n: slots }));
-          }
-          if (slots === this.plugin.settings.transferParallel) return;
-          this.plugin.settings.transferParallel = slots;
-          await this.plugin.saveSettings();
-        };
-        text.onChange((value) => { void apply(value, false); });
-        text.inputEl.addEventListener("change", () => { void apply(text.getValue(), true); });
-      });
-
     new Setting(containerEl)
       .setName(t("conflictPolicy"))
       .setDesc(t("conflictPolicyDesc"))
@@ -332,92 +273,16 @@ export class InkwellSettingTab extends PluginSettingTab {
         });
       });
     new Setting(containerEl)
-      .setName(t("maxFile"))
-      .setDesc(t("maxFileDesc"))
-      .addText((text) => {
-        text.setValue(String(Math.round(this.plugin.settings.maxFileBytes / (1024 * 1024))));
-        text.inputEl.addEventListener("change", () => {
-          const mb = Number(text.getValue());
-          this.plugin.settings.maxFileBytes = clampMaxFileBytes(Number.isFinite(mb) ? mb * 1024 * 1024 : this.plugin.settings.maxFileBytes);
-          text.setValue(String(Math.round(this.plugin.settings.maxFileBytes / (1024 * 1024))));
-          void this.plugin.saveSettings();
-        });
-      });
-    new Setting(containerEl)
-      .setName(t("excludePatterns"))
-      .setDesc(t("excludePatternsDesc"))
-      .addTextArea((text) => {
-        text.setValue((this.plugin.settings.excludePatterns ?? []).join("\n"));
-        text.onChange(async (value) => {
-          this.plugin.settings.excludePatterns = value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean).slice(0, 200);
-          await this.plugin.saveSettings();
-        });
-      });
-    this.numberSetting(containerEl, t("vaultMaxFiles"), t("vaultMaxFilesDesc"), this.plugin.settings.vaultMaxFiles, async (value) => {
-      this.plugin.settings.vaultMaxFiles = clampNonNegative(value, 0, 1_000_000);
-      await this.plugin.saveSettings();
-    });
-    this.numberSetting(containerEl, t("vaultMaxBytes"), t("vaultMaxBytesDesc"), Math.round(this.plugin.settings.vaultMaxBytes / (1024 * 1024)), async (value) => {
-      this.plugin.settings.vaultMaxBytes = clampNonNegative(Number(value) * 1024 * 1024, 0, 1024 * 1024 * 1024 * 1024);
-      await this.plugin.saveSettings();
-    });
-    this.numberSetting(containerEl, t("trashDays"), "", this.plugin.settings.trashDays, async (value) => {
-      this.plugin.settings.trashDays = clampTrashDays(value);
-      await this.plugin.saveSettings();
-    });
-    this.numberSetting(containerEl, t("trashFiles"), "", this.plugin.settings.trashMaxFiles, async (value) => {
-      this.plugin.settings.trashMaxFiles = clampNonNegative(value, 200, 100_000);
-      await this.plugin.saveSettings();
-    });
-    new Setting(containerEl).setName(t("trashTitle")).addButton((button) => {
-      button.setButtonText(t("trashOpen")).onClick(() => { new TrashModal(this.app, this.plugin).open(); });
-    });
-    new Setting(containerEl)
-      .setName(t("autoVersionLimit"))
-      .setDesc(t("autoVersionLimitDesc"))
-      .addText((text) => {
-        text.setPlaceholder("100")
-          .setValue(String(this.plugin.settings.autoVersionLimit));
-        const apply = async (value: string, snap: boolean) => {
-          const raw = Number(value.trim());
-          if (!Number.isFinite(raw) || !Number.isInteger(raw)) return;
-          if (!snap && (raw < 1 || raw > 256)) return;
-          const limit = clampAutoVersionLimit(raw);
-          if (snap && String(limit) !== value.trim()) {
-            text.setValue(String(limit));
-            new Notice(t("autoVersionLimitRange", { n: limit }));
-          }
-          if (limit === this.plugin.settings.autoVersionLimit) return;
-          this.plugin.settings.autoVersionLimit = limit;
-          await this.plugin.saveSettings();
-        };
-        text.onChange((value) => { void apply(value, false); });
-        text.inputEl.addEventListener("change", () => { void apply(text.getValue(), true); });
-      });
-
-    new Setting(containerEl)
-      .setName(t("openHistory"))
-      .setDesc(t("openHistoryDesc"))
+      .setName(t("advancedSettings"))
+      .setDesc(t("advancedSettingsDesc"))
       .addButton((button) => {
-        button.setButtonText(t("openHistory")).onClick(() => {
-          this.plugin.openFileHistory();
+        button.setButtonText(t("advancedSettings")).onClick(() => {
+          new AdvancedSettingsModal(this.app, this.plugin, () => this.display()).open();
         });
       });
-
-    if (this.plugin.settings.encryptNotes && this.plugin.settings.boundVaultId) {
-      new Setting(containerEl)
-        .setName(t("wipePlainHistory"))
-        .setDesc(t("wipePlainHistoryDesc"))
-        .addButton((button) => {
-          button.setButtonText(t("wipePlainHistory")).setWarning().onClick(() => {
-            wipePlaintextHistory(this.plugin);
-          });
-        });
-    }
 
     const actions = new Setting(containerEl)
       .setName(t("actions"))
-      .addButton((button) => button.setButtonText(t("test")).onClick(() => { void this.testConnection(); }))
       .addButton((button) => button.setButtonText(t("syncNow")).setCta().onClick(() => { void this.plugin.syncNow(true); }));
     if (this.plugin.settings.syncMode === "push_only") {
       actions.addButton((button) => button.setButtonText(t("pullRemote")).onClick(() => { void this.plugin.pullNow(true); }));
@@ -432,6 +297,13 @@ export class InkwellSettingTab extends PluginSettingTab {
     this.plugin.onAccountFilled = () => {
       this.display();
     };
+
+    new Setting(containerEl)
+      .setName(t("about"))
+      .setDesc(t("aboutDesc", { version: this.plugin.manifest.version }))
+      .addButton((button) => {
+        button.setButtonText(t("openWebsite")).onClick(() => openExternal(OFFICIAL_WEBSITE));
+      });
   }
 
   hide(): void {
@@ -441,45 +313,34 @@ export class InkwellSettingTab extends PluginSettingTab {
     super.hide();
   }
 
-  private renderSharedLogin(containerEl: HTMLElement): void {
+  private renderSharedConfig(containerEl: HTMLElement): void {
     const available = isDesktopApp() && !sharedConfigProblem();
     if (!available) return;
+    const enabled = this.plugin.settings.sharedConfig;
     const shared = readSharedConfig().config;
-    const kind = sharedLoginKind(this.plugin.settings, shared, true);
-    const account = shared?.displayName || shared?.accountId || "";
-    const desc = kind === "logged-out"
-      ? t("sharedLoginHold", { account })
-      : kind === "shared-empty"
-        ? t("sharedLoginEmpty")
-        : kind === "differs"
-          ? t("sharedLoginDiffers")
-          : kind === "matches"
-            ? t("sharedLoginMatch")
-            : t("sharedLoginScope");
-    const row = new Setting(containerEl).setName(t("sharedLogin")).setDesc(desc);
-    if (kind === "shared-empty" || kind === "differs" || kind === "matches") {
-      row.addButton((button) => {
-        button.setButtonText(t("sharedCopy"));
-        if (kind === "differs") button.setWarning();
-        button.onClick(() => {
-          const wrote = this.plugin.publishSharedLogin();
-          new Notice(wrote ? t("sharedCopied") : t("sharedCopyFailed"));
-          if (wrote) this.display();
-        });
-      });
-    } else if (kind === "logged-out") {
-      row.addButton((button) => {
-        button.setButtonText(t("sharedUse")).onClick(async () => {
-          if (!this.plugin.useSharedLogin()) {
-            new Notice(t("sharedUseFailed"));
-            return;
+    const name = shared?.displayName || shared?.accountId || "";
+    const state = enabled
+      ? (name ? t("sharedConfigOn", { name }) : t("sharedConfigOnEmpty"))
+      : t("sharedConfigOff");
+    new Setting(containerEl)
+      .setName(t("sharedConfig"))
+      .setDesc(`${t("sharedConfigDesc")}\n${state}`)
+      .addToggle((toggle) => {
+        toggle.setValue(enabled).onChange(async (value) => {
+          this.plugin.settings.sharedConfig = value;
+          let changed = false;
+          if (value) {
+            changed = vaultHasLogin(this.plugin.settings)
+              ? this.plugin.publishSharedLogin()
+              : this.plugin.useSharedLogin();
           }
           await this.plugin.saveSettings();
-          new Notice(t("sharedUsed"));
+          new Notice(value
+            ? (changed ? t("sharedConfigEnabled") : t("sharedConfigEnabledEmpty"))
+            : t("sharedConfigDisabled"));
           this.display();
         });
       });
-    }
   }
 
   private async refreshProfile(): Promise<void> {
@@ -516,6 +377,7 @@ export class InkwellSettingTab extends PluginSettingTab {
     this.plugin.settings.skipSharedLogin = true;
     this.plugin.settings.apiToken = "";
     this.plugin.settings.accountId = "";
+    this.plugin.settings.loginCode = "";
     this.plugin.settings.displayName = "";
     this.plugin.settings.encryptNotes = false;
     await this.plugin.saveSettings();
@@ -548,123 +410,50 @@ export class InkwellSettingTab extends PluginSettingTab {
     }
   }
 
-  private async openSite(): Promise<void> {
+  private async loginBusiness(): Promise<void> {
+    new Notice(t("businessComingSoon"));
+  }
+
+  private clearLoginForHostChange(): void {
+    if (!this.plugin.settings.apiToken.trim()) return;
+    this.plugin.rememberBinding();
+    this.plugin.clearFileIndex();
+    this.plugin.settings.apiToken = "";
+    this.plugin.settings.accountId = "";
+    this.plugin.settings.loginCode = "";
+    this.plugin.settings.displayName = "";
+    this.plugin.settings.boundAccountId = "";
+    this.plugin.settings.encryptNotes = false;
+    this.plugin.settings.skipSharedLogin = true;
+    this.plugin.refreshRibbon();
+    new Notice(t("serverChanged"));
+  }
+
+  private async checkServer(): Promise<void> {
+    if (!this.plugin.settings.host.trim()) {
+      new Notice(t("hostRequired"));
+      return;
+    }
+    const pending = new Notice(t("checkingServer"), 0);
     try {
-      const host = resolveSyncHost(this.plugin.settings.host);
-      const token = this.plugin.settings.apiToken.trim();
-      if (!token) throw new Error(t("loginFirst"));
-      const { code } = await new SyncClient(host, token).webSession();
-      openExternal(`${host}/account/enter?code=${encodeURIComponent(code)}`);
+      const health = await fetchHealth(resolveSyncHost(this.plugin.settings.host));
+      pending.hide();
+      const mode = health.oidc ? t("modeSso") : health.devLogin ? t("modeDev") : t("modeOk");
+      new Notice(t("serverReachable", { mode }));
+    } catch (error) {
+      pending.hide();
+      new Notice(error instanceof Error ? error.message : t("connectionFailed"));
+    }
+  }
+
+  private openServerInBrowser(): void {
+    try {
+      openExternal(resolveSyncHost(this.plugin.settings.host));
     } catch (error) {
       new Notice(error instanceof Error ? error.message : t("cannotOpen"));
     }
   }
 
-  private numberSetting(
-    containerEl: HTMLElement,
-    name: string,
-    desc: string,
-    value: number,
-    save: (value: number) => Promise<void>,
-  ): void {
-    new Setting(containerEl).setName(name).setDesc(desc).addText((text) => {
-      text.setValue(String(value));
-      text.inputEl.addEventListener("change", () => {
-        const parsed = Number(text.getValue());
-        void save(Number.isFinite(parsed) ? parsed : value).then(() => {
-          text.setValue(text.getValue());
-        });
-      });
-    });
-  }
-
-  private async changePassword(): Promise<void> {
-    try {
-      const client = new SyncClient(resolveSyncHost(this.plugin.settings.host), this.plugin.settings.apiToken);
-      await client.changePassword(this.currentPassword, this.nextPassword);
-      this.currentPassword = "";
-      this.nextPassword = "";
-      new Notice(t("passwordChanged"));
-      this.display();
-    } catch (error) {
-      new Notice(error instanceof Error ? error.message : t("syncFailed"));
-    }
-  }
-
-  private async redeemPairing(): Promise<void> {
-    if (!this.pairingCode.trim()) {
-      new Notice(t("pairingNeedCode"));
-      return;
-    }
-    try {
-      const host = resolveSyncHost(this.plugin.settings.host);
-      const session = await new SyncClient(host, "").redeemPairing(this.pairingCode);
-      this.plugin.setLogin(session.accountId, session.apiToken, session.displayName ?? "");
-      this.pairingCode = "";
-      await this.plugin.saveSettings();
-      await this.plugin.refreshBoundIdentity();
-      await this.plugin.alignEncryptionWithRemote();
-      new Notice(t("loggedIn"));
-      this.display();
-      if (!hasActiveBinding(this.plugin.settings)) promptBind(this.plugin);
-    } catch (error) {
-      new Notice(error instanceof Error ? error.message : t("pairingFailed"));
-    }
-  }
-
-  private async login(): Promise<void> {
-    try {
-      const host = resolveSyncHost(this.plugin.settings.host);
-      const boot = await fetchBootstrap(host, this.plugin.settings.accessToken, true);
-      if (boot.mode === "single" && boot.accountId && boot.apiToken) {
-        this.plugin.setLogin(boot.accountId, boot.apiToken, boot.displayName ?? "");
-        await this.plugin.saveSettings();
-        await this.plugin.refreshBoundIdentity();
-        await this.plugin.alignEncryptionWithRemote();
-        new Notice(t("loggedIn"));
-        this.display();
-        if (!hasActiveBinding(this.plugin.settings)) promptBind(this.plugin);
-        return;
-      }
-      if (!this.loginId || !this.loginPassword) {
-        new Notice(t("loginNeedPassword"));
-        return;
-      }
-      const session = await new SyncClient(host, "").loginPassword(this.loginId, this.loginPassword);
-      this.plugin.setLogin(session.accountId, session.apiToken, session.displayName || this.loginId);
-      this.loginPassword = "";
-      await this.plugin.saveSettings();
-      await this.plugin.refreshBoundIdentity();
-      await this.plugin.alignEncryptionWithRemote();
-      new Notice(t("loggedIn"));
-      this.display();
-      if (!hasActiveBinding(this.plugin.settings)) promptBind(this.plugin);
-    } catch (error) {
-      new Notice(error instanceof Error ? error.message : t("loginFailed"));
-    }
-  }
-
-  private async testConnection(): Promise<void> {
-    try {
-      const host = resolveSyncHost(this.plugin.settings.host);
-      const health = await fetchHealth(host);
-      const mode = health.oidc ? t("modeSso") : health.devLogin ? t("modeDev") : t("modeOk");
-      const token = this.plugin.settings.apiToken.trim();
-      if (!token) {
-        new Notice(t("reachable", { mode }));
-        return;
-      }
-      const listed = await new SyncClient(host, token).vaults();
-      const files = listed.vaults.reduce((sum, vault) => sum + vault.files, 0);
-      const names = listed.vaults.map((vault) => vault.name).join(", ") || t("none");
-      this.plugin.settings.lastSyncSummary = t("connected", { vaults: listed.vaults.length, files, names });
-      await this.plugin.saveSettings();
-      this.statusEl?.setText(this.plugin.settings.lastSyncSummary);
-      new Notice(this.plugin.settings.lastSyncSummary);
-    } catch (error) {
-      new Notice(error instanceof Error ? error.message : t("connectionFailed"));
-    }
-  }
 }
 
 function autoSyncText(plugin: InkwellPlugin): string {
@@ -687,22 +476,255 @@ function confirmEncrypt(app: App): Promise<boolean> {
   });
 }
 
-class SyncTypesModal extends Modal {
+function numberSetting(
+  containerEl: HTMLElement,
+  name: string,
+  desc: string,
+  value: number,
+  save: (value: number) => Promise<void>,
+): void {
+  new Setting(containerEl).setName(name).setDesc(desc).addText((text) => {
+    text.setValue(String(value));
+    text.inputEl.addEventListener("change", () => {
+      const parsed = Number(text.getValue());
+      void save(Number.isFinite(parsed) ? parsed : value).then(() => {
+        text.setValue(text.getValue());
+      });
+    });
+  });
+}
+
+class LoginModal extends Modal {
+  private code = "";
+  private key = "";
+
+  constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText(t("login"));
+    this.contentEl.createEl("p", { text: t("pairingContactAdmin"), cls: "inkwell-status-line" });
+    new Setting(this.contentEl)
+      .setName(t("pairingCode"))
+      .addText((text) => {
+        text.setPlaceholder("HOME-7K2Q");
+        text.inputEl.maxLength = 40;
+        text.inputEl.style.textTransform = "uppercase";
+        text.inputEl.addEventListener("input", () => {
+          const cleaned = text.inputEl.value.toUpperCase().replace(/[^A-Z0-9\u4e00-\u9fff-]/g, "");
+          if (text.inputEl.value !== cleaned) text.inputEl.value = cleaned;
+          this.code = cleaned.trim();
+        });
+        text.onChange((value) => { this.code = value.trim().toUpperCase(); });
+      });
+    new Setting(this.contentEl)
+      .setName(t("syncKey"))
+      .setDesc(t("syncKeyDesc"))
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text.setPlaceholder(t("syncKey"));
+        text.onChange((value) => { this.key = value.trim(); });
+      });
+    const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
+    const submit = actions.createEl("button", { text: t("pairingLogin"), cls: "mod-cta" });
+    submit.onclick = () => { void this.login(); };
+    const cancel = actions.createEl("button", { text: t("cancel") });
+    cancel.onclick = () => this.close();
+  }
+
+  private async login(): Promise<void> {
+    if (!this.plugin.settings.host.trim()) {
+      new Notice(t("hostRequired"));
+      return;
+    }
+    if (!this.code) {
+      new Notice(t("pairingNeedCode"));
+      return;
+    }
+    if (!this.key) {
+      new Notice(t("loginKeyRequired"));
+      return;
+    }
+    try {
+      const host = resolveSyncHost(this.plugin.settings.host);
+      const session = await new SyncClient(host, "").redeemPairing(this.code, this.key);
+      this.plugin.setLogin(session.accountId, session.apiToken, session.displayName ?? "", session.loginCode ?? this.code);
+      await this.plugin.saveSettings();
+      await this.plugin.refreshBoundIdentity();
+      await this.plugin.alignEncryptionWithRemote();
+      new Notice(t("loggedIn"));
+      this.close();
+      this.done();
+      if (!hasActiveBinding(this.plugin.settings)) promptBind(this.plugin);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (/pairing code or key is incorrect/i.test(message)) new Notice(t("pairingInvalid"));
+      else if (/too many/i.test(message)) new Notice(t("pairingTooMany"));
+      else if (/login key must be at least/i.test(message)) new Notice(t("loginKeyTooShort"));
+      else new Notice(message || t("pairingFailed"));
+    }
+  }
+}
+
+class AdvancedSettingsModal extends Modal {
+  private draft: {
+    maxFileMb: number;
+    vaultMaxFiles: number;
+    vaultMaxBytesMb: number;
+    trashDays: number;
+    trashMaxFiles: number;
+    autoSync: boolean;
+    autoSyncSeconds: number;
+    transferParallel: number;
+    autoVersionLimit: number;
+  };
+
+  constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
+    super(app);
+    const settings = plugin.settings;
+    this.draft = {
+      maxFileMb: Math.round(settings.maxFileBytes / (1024 * 1024)),
+      vaultMaxFiles: settings.vaultMaxFiles,
+      vaultMaxBytesMb: Math.round(settings.vaultMaxBytes / (1024 * 1024)),
+      trashDays: settings.trashDays,
+      trashMaxFiles: settings.trashMaxFiles,
+      autoSync: settings.autoSync,
+      autoSyncSeconds: settings.autoSyncSeconds,
+      transferParallel: settings.transferParallel,
+      autoVersionLimit: settings.autoVersionLimit,
+    };
+  }
+
+  onOpen(): void {
+    this.titleEl.setText(t("advancedTitle"));
+    this.contentEl.createEl("p", { text: t("advancedSettingsDesc"), cls: "inkwell-status-line" });
+
+    numberSetting(this.contentEl, t("maxFile"), t("maxFileDesc"), this.draft.maxFileMb, async (value) => {
+      this.draft.maxFileMb = value;
+    });
+    numberSetting(this.contentEl, t("vaultMaxFiles"), t("vaultMaxFilesDesc"), this.draft.vaultMaxFiles, async (value) => {
+      this.draft.vaultMaxFiles = value;
+    });
+    numberSetting(this.contentEl, t("vaultMaxBytes"), t("vaultMaxBytesDesc"), this.draft.vaultMaxBytesMb, async (value) => {
+      this.draft.vaultMaxBytesMb = value;
+    });
+    numberSetting(this.contentEl, t("trashDays"), t("trashDaysDesc"), this.draft.trashDays, async (value) => {
+      this.draft.trashDays = value;
+    });
+    numberSetting(this.contentEl, t("trashFiles"), "", this.draft.trashMaxFiles, async (value) => {
+      this.draft.trashMaxFiles = value;
+    });
+    new Setting(this.contentEl).setName(t("trashTitle")).addButton((button) => {
+      button.setButtonText(t("trashOpen")).onClick(() => { new TrashModal(this.app, this.plugin).open(); });
+    });
+
+    new Setting(this.contentEl)
+      .setName(t("autoSync"))
+      .setDesc(t("autoSyncDesc"))
+      .addToggle((toggle) => {
+        toggle.setValue(this.draft.autoSync).onChange((value) => { this.draft.autoSync = value; });
+      })
+      .addText((text) => {
+        text.setPlaceholder("30")
+          .setValue(String(this.draft.autoSyncSeconds));
+        text.onChange((value) => {
+          const seconds = Number(value.trim());
+          if (Number.isFinite(seconds) && Number.isInteger(seconds)) this.draft.autoSyncSeconds = seconds;
+        });
+      });
+
+    numberSetting(this.contentEl, t("transferParallel"), t("transferParallelDesc"), this.draft.transferParallel, async (value) => {
+      this.draft.transferParallel = value;
+    });
+    numberSetting(this.contentEl, t("autoVersionLimit"), t("autoVersionLimitDesc"), this.draft.autoVersionLimit, async (value) => {
+      this.draft.autoVersionLimit = value;
+    });
+
+    new Setting(this.contentEl)
+      .setName(t("openHistory"))
+      .setDesc(t("openHistoryDesc"))
+      .addButton((button) => {
+        button.setButtonText(t("openHistory")).onClick(() => { this.plugin.openFileHistory(); });
+      });
+
+    if (this.plugin.settings.encryptNotes && this.plugin.settings.boundVaultId) {
+      new Setting(this.contentEl)
+        .setName(t("wipePlainHistory"))
+        .setDesc(t("wipePlainHistoryDesc"))
+        .addButton((button) => {
+          button.setButtonText(t("wipePlainHistory")).setWarning().onClick(() => {
+            wipePlaintextHistory(this.plugin);
+          });
+        });
+    }
+
+    const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
+    const save = actions.createEl("button", { text: t("save"), cls: "mod-cta" });
+    save.onclick = () => { void this.save(); };
+    const cancel = actions.createEl("button", { text: t("cancel") });
+    cancel.onclick = () => this.close();
+  }
+
+  private async save(): Promise<void> {
+    const settings = this.plugin.settings;
+    settings.maxFileBytes = clampMaxFileBytes(this.draft.maxFileMb * 1024 * 1024);
+    settings.vaultMaxFiles = clampNonNegative(this.draft.vaultMaxFiles, 0, 1_000_000);
+    settings.vaultMaxBytes = clampNonNegative(this.draft.vaultMaxBytesMb * 1024 * 1024, 0, 1024 * 1024 * 1024 * 1024);
+    settings.trashDays = clampTrashDays(this.draft.trashDays);
+    settings.trashMaxFiles = clampNonNegative(this.draft.trashMaxFiles, 200, 100_000);
+    settings.autoSync = this.draft.autoSync;
+    settings.autoSyncSeconds = Math.min(86400, Math.max(30, Math.floor(this.draft.autoSyncSeconds || 30)));
+    settings.transferParallel = clampTransferParallel(this.draft.transferParallel);
+    settings.autoVersionLimit = clampAutoVersionLimit(this.draft.autoVersionLimit);
+    await this.plugin.saveSettings();
+    this.plugin.reschedule();
+    new Notice(t("advancedSaved"));
+    this.close();
+  }
+
+  onClose(): void {
+    this.done();
+  }
+}
+
+class SyncSettingsModal extends Modal {
   private selected = new Set<string>();
   private includeOther = true;
   private custom: string[] = [];
   private customBox: HTMLElement | null = null;
+  private excludePatterns: string[] = [];
+  private excludeBox: HTMLElement | null = null;
+  private obsidianConfig: ObsidianConfigSettings = { ...DEFAULT_OBSIDIAN_CONFIG };
+  private groupButtons: Array<{ button: HTMLButtonElement; suffixes: string[] }> = [];
+  private dirty = false;
+  private saveTimer: number | null = null;
 
   constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
     super(app);
     this.selected = new Set(plugin.settings.syncSuffixes);
     this.includeOther = plugin.settings.syncOther;
     this.custom = [...plugin.settings.customSuffixes];
+    this.excludePatterns = [...(plugin.settings.excludePatterns ?? [])];
+    this.obsidianConfig = { ...DEFAULT_OBSIDIAN_CONFIG, ...plugin.settings.obsidianConfig };
   }
 
   onOpen(): void {
-    this.titleEl.setText(t("syncTypesTitle"));
-    this.contentEl.createEl("p", { text: t("syncTypesDesc") });
+    this.groupButtons = [];
+    this.modalEl.addClass("inkwell-live-modal");
+    this.containerEl.querySelectorAll(".modal-close-button").forEach((button) => button.remove());
+    const close = this.modalEl.createEl("button", {
+      cls: "inkwell-modal-close",
+      attr: { "aria-label": t("close") },
+    });
+    setIcon(close, "x");
+    close.onclick = () => this.close();
+    this.containerEl.querySelector<HTMLElement>(".modal-bg")?.addEventListener("click", () => this.close());
+    this.titleEl.setText(t("syncSettings"));
+    this.titleEl.addClass("inkwell-sync-title");
+    this.contentEl.addClass("inkwell-sync-modal");
+    this.contentEl.createEl("p", { text: t("syncSettingsDesc") });
+    this.contentEl.createEl("p", { text: t("syncTypesDesc"), cls: "inkwell-status-line" });
     const names = {
       image: t("groupImage"),
       video: t("groupVideo"),
@@ -711,15 +733,44 @@ class SyncTypesModal extends Modal {
       obsidian: t("groupObsidian"),
     } as const;
     for (const group of FILE_GROUPS) {
-      this.contentEl.createEl("h3", { text: names[group.id] });
+      const head = this.contentEl.createDiv({ cls: "inkwell-group-head" });
+      head.createEl("h3", { text: names[group.id] });
+      const selectAll = head.createEl("button", {
+        text: t("selectAll"),
+        cls: "inkwell-select-all",
+      });
       const grid = this.contentEl.createDiv({ cls: "inkwell-suffixes" });
       for (const suffix of group.suffixes) {
         this.suffixCheck(grid, suffix);
       }
+      this.groupButtons.push({ button: selectAll, suffixes: group.suffixes });
+      selectAll.onclick = () => {
+        const all = group.suffixes.every((suffix) => this.selected.has(suffix));
+        for (const suffix of group.suffixes) {
+          if (all) this.selected.delete(suffix);
+          else this.selected.add(suffix);
+        }
+        const inputs = grid.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+        inputs.forEach((input, index) => {
+          input.checked = this.selected.has(group.suffixes[index] ?? "");
+        });
+        this.refreshGroupButtons();
+        this.scheduleSave();
+      };
     }
+    this.refreshGroupButtons();
+    this.contentEl.createEl("h3", { text: t("groupOther") });
+    const other = this.contentEl.createEl("label", { cls: "inkwell-check" });
+    const otherInput = other.createEl("input", { type: "checkbox" });
+    otherInput.checked = this.includeOther;
+    otherInput.onchange = () => {
+      this.includeOther = otherInput.checked;
+      this.scheduleSave();
+    };
+    other.createSpan({ text: t("groupOtherDesc") });
     this.contentEl.createEl("h3", { text: t("customSuffixes") });
     this.contentEl.createEl("p", { text: t("customSuffixDesc"), cls: "inkwell-status-line" });
-    this.customBox = this.contentEl.createDiv({ cls: "inkwell-suffixes" });
+    this.customBox = this.contentEl.createDiv({ cls: "inkwell-suffixes inkwell-custom-suffixes" });
     this.renderCustom();
     const addRow = this.contentEl.createDiv({ cls: "inkwell-name" });
     const input = addRow.createEl("input", { type: "text" });
@@ -739,30 +790,88 @@ class SyncTypesModal extends Modal {
       this.selected.add(suffix);
       input.value = "";
       this.renderCustom();
+      this.scheduleSave();
     };
-    this.contentEl.createEl("h3", { text: t("groupOther") });
-    const other = this.contentEl.createEl("label", { cls: "inkwell-check" });
-    const otherInput = other.createEl("input", { type: "checkbox" });
-    otherInput.checked = this.includeOther;
-    otherInput.onchange = () => {
-      this.includeOther = otherInput.checked;
+    this.contentEl.createEl("h3", { text: t("obsidianConfigTitle") });
+    this.contentEl.createEl("p", { text: t("obsidianConfigDesc"), cls: "inkwell-status-line" });
+    const configRows = [
+      ["app", "configApp", "configAppDesc"],
+      ["pluginSwitches", "configPluginSwitches", "configPluginSwitchesDesc"],
+      ["themes", "configThemes", "configThemesDesc"],
+      ["other", "configOther", "configOtherDesc"],
+      ["thirdPartyPlugins", "configThirdPartyPlugins", "configThirdPartyPluginsDesc"],
+      ["hotkeys", "configHotkeys", "configHotkeysDesc"],
+      ["workspace", "configWorkspace", "configWorkspaceDesc"],
+    ] as const satisfies ReadonlyArray<readonly [ObsidianConfigCategory, Parameters<typeof t>[0], Parameters<typeof t>[0]]>;
+    for (const [category, labelKey, descKey] of configRows) {
+      const row = this.contentEl.createEl("label", { cls: "inkwell-check inkwell-config-row" });
+      const toggle = row.createEl("input", { type: "checkbox" });
+      toggle.checked = this.obsidianConfig[category];
+      toggle.onchange = () => {
+        this.obsidianConfig[category] = toggle.checked;
+        this.scheduleSave();
+      };
+      row.createSpan({ text: t(labelKey), cls: "inkwell-config-name" });
+      row.createEl("div", { text: t(descKey), cls: "inkwell-status-line" });
+    }
+    this.contentEl.createEl("h3", { text: t("excludePatterns") });
+    this.contentEl.createEl("p", { text: t("excludePatternsDesc"), cls: "inkwell-status-line" });
+    const excludeAdd = this.contentEl.createDiv({ cls: "inkwell-exclude-add" });
+    const excludeInput = excludeAdd.createEl("input", {
+      type: "text",
+      cls: "inkwell-exclude-input",
+      attr: {
+        list: "inkwell-exclude-suggestions",
+        "aria-label": t("excludeAddPlaceholder"),
+      },
+    });
+    excludeInput.placeholder = t("excludeAddPlaceholder");
+    const suggestions = this.contentEl.createEl("datalist", { attr: { id: "inkwell-exclude-suggestions" } });
+    const folders = this.app.vault.getAllFolders(false)
+      .map((folder) => `${folder.path}/`)
+      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")));
+    const files = this.app.vault.getFiles()
+      .map((file) => file.path)
+      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")));
+    for (const value of [...folders, ...files].sort((a, b) => a.localeCompare(b)).slice(0, 4000)) {
+      suggestions.createEl("option", { value });
+    }
+    const addPattern = () => {
+      const pattern = excludeInput.value.trim();
+      if (!pattern) return;
+      if (!this.excludePatterns.includes(pattern)) this.excludePatterns.push(pattern);
+      excludeInput.value = "";
+      this.renderExcludePatterns();
+      this.scheduleSave();
     };
-    other.createSpan({ text: t("groupOtherDesc") });
-    const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
-    const ok = actions.createEl("button", { text: t("save"), cls: "mod-cta" });
-    ok.onclick = () => { void this.save(); };
-    const cancel = actions.createEl("button", { text: t("cancel") });
-    cancel.onclick = () => this.close();
+    const addButton = excludeAdd.createEl("button", { text: t("excludeAdd") });
+    addButton.onclick = addPattern;
+    excludeInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      addPattern();
+    });
+    this.excludeBox = this.contentEl.createDiv({ cls: "inkwell-exclude-list" });
+    this.renderExcludePatterns();
+  }
+
+  private refreshGroupButtons(): void {
+    for (const { button, suffixes } of this.groupButtons) {
+      const all = suffixes.every((suffix) => this.selected.has(suffix));
+      button.setText(all ? t("deselectAll") : t("selectAll"));
+    }
   }
 
   private suffixCheck(grid: HTMLElement, suffix: string, removable = false): void {
-    const row = grid.createDiv({ cls: "inkwell-check" });
+    const row = grid.createDiv({ cls: removable ? "inkwell-suffix-item" : "inkwell-check" });
     const label = row.createEl("label", { cls: "inkwell-check" });
     const input = label.createEl("input", { type: "checkbox" });
     input.checked = this.selected.has(suffix);
     input.onchange = () => {
       if (input.checked) this.selected.add(suffix);
       else this.selected.delete(suffix);
+      this.refreshGroupButtons();
+      this.scheduleSave();
     };
     label.createSpan({ text: `.${suffix}` });
     if (!removable) return;
@@ -771,6 +880,7 @@ class SyncTypesModal extends Modal {
       this.custom = this.custom.filter((item) => item !== suffix);
       this.selected.delete(suffix);
       this.renderCustom();
+      this.scheduleSave();
     };
   }
 
@@ -780,20 +890,68 @@ class SyncTypesModal extends Modal {
     for (const suffix of this.custom) this.suffixCheck(this.customBox, suffix, true);
   }
 
-  private async save(): Promise<void> {
+  private renderExcludePatterns(): void {
+    if (!this.excludeBox) return;
+    this.excludeBox.empty();
+    this.excludePatterns.forEach((pattern, index) => {
+      const row = this.excludeBox!.createDiv({ cls: "inkwell-exclude-item" });
+      row.createSpan({
+        text: pattern.replace(/^\/+|\/+$/g, ""),
+        cls: "inkwell-exclude-item-name",
+      });
+      const remove = row.createEl("button", { text: t("removeSuffix"), cls: "inkwell-exclude-remove" });
+      remove.onclick = () => {
+        this.excludePatterns.splice(index, 1);
+        this.renderExcludePatterns();
+        this.scheduleSave();
+      };
+    });
+    if (this.excludePatterns.length === 0) {
+      this.excludeBox.createEl("p", { text: t("excludeEmpty"), cls: "inkwell-status-line" });
+    }
+  }
+
+  private scheduleSave(): void {
+    this.dirty = true;
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null;
+      void this.persist();
+    }, 150);
+  }
+
+  private async persist(): Promise<void> {
+    if (!this.dirty) return;
+    this.dirty = false;
     this.plugin.settings.customSuffixes = [...this.custom];
     this.plugin.settings.syncSuffixes = [...this.selected];
     this.plugin.settings.syncOther = this.includeOther;
+    this.plugin.settings.obsidianConfig = { ...this.obsidianConfig };
+    this.plugin.settings.excludePatterns = this.excludePatterns
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 200);
     this.plugin.settings.changeCursor = null;
     this.plugin.settings.pendingPullCount = 0;
     await this.plugin.saveSettings();
-    new Notice(t("suffixSaved"));
-    this.close();
-    this.done();
   }
+
+  onClose(): void {
+    if (this.saveTimer !== null) {
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    void this.persist()
+      .catch((error) => console.warn("Could not save sync settings", error))
+      .finally(() => this.done());
+  }
+
 }
 
 class VaultManageModal extends Modal {
+  private vaults: VaultStat[] = [];
+  private deleting = new Set<string>();
+
   constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
     super(app);
   }
@@ -818,35 +976,59 @@ class VaultManageModal extends Modal {
   }
 
   private render(vaults: VaultStat[]): void {
+    this.vaults = vaults;
     this.contentEl.empty();
+    const toolbar = this.contentEl.createDiv({ cls: "inkwell-actions" });
+    const newVault = toolbar.createEl("button", { text: t("newVaultAndBind"), cls: "mod-cta" });
+    newVault.onclick = () => {
+      this.close();
+      this.done();
+      new NewVaultModal(this.app, this.plugin, this.done).open();
+    };
+    const switchVault = toolbar.createEl("button", { text: t("switchVault") });
+    switchVault.onclick = () => {
+      this.close();
+      this.done();
+      promptBind(this.plugin);
+    };
     if (vaults.length === 0) {
       this.contentEl.createEl("p", { text: t("manageVaultsEmpty") });
-      return;
-    }
-    const list = this.contentEl.createDiv({ cls: "inkwell-vaults" });
-    for (const vault of vaults) {
-      const current = hasActiveBinding(this.plugin.settings) && vault.id === this.plugin.settings.boundVaultId;
-      const row = list.createDiv({ cls: "inkwell-vault" });
-      row.createEl("div", { text: current ? `${vault.name} · ${t("currentRemote")}` : vault.name });
-      row.createEl("div", {
-        text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) })} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
-        cls: "inkwell-status-line",
-      });
-      const actions = row.createDiv({ cls: "inkwell-actions" });
-      if (!current) {
-        const rebind = actions.createEl("button", { text: t("rebind") });
-        rebind.onclick = () => {
-          new RebindConfirm(this.app, vault.name, (ok) => {
-            if (ok) void this.rebind(vault);
+    } else {
+      const list = this.contentEl.createDiv({ cls: "inkwell-vaults" });
+      for (const vault of vaults) {
+        const current = hasActiveBinding(this.plugin.settings) && vault.id === this.plugin.settings.boundVaultId;
+        const row = list.createDiv({ cls: "inkwell-vault" });
+        row.createEl("div", { text: current ? `${vault.name} · ${t("currentRemote")}` : vault.name });
+        row.createEl("div", {
+          text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) })} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
+          cls: "inkwell-status-line",
+        });
+        const actions = row.createDiv({ cls: "inkwell-actions" });
+        if (current) {
+          const rebind = actions.createEl("button", { text: t("switchVaultCurrent") });
+          rebind.onclick = () => {
+            this.close();
+            this.done();
+            promptBind(this.plugin);
+          };
+        } else {
+          const rebind = actions.createEl("button", { text: t("rebind") });
+          rebind.onclick = () => {
+            new RebindConfirm(this.app, vault.name, (ok) => {
+              if (ok) void this.rebind(vault);
+            }).open();
+          };
+        }
+        const busy = this.deleting.has(vault.id);
+        const remove = actions.createEl("button", { text: busy ? t("deletingVault") : t("deleteVault"), cls: "mod-warning" });
+        remove.disabled = busy;
+        remove.onclick = () => {
+          if (this.deleting.has(vault.id)) return;
+          new DeleteVaultConfirm(this.app, vault.name, (ok) => {
+            if (ok) void this.remove(vault);
           }).open();
         };
       }
-      const remove = actions.createEl("button", { text: t("deleteVault"), cls: "mod-warning" });
-      remove.onclick = () => {
-        new DeleteVaultConfirm(this.app, vault.name, (ok) => {
-          if (ok) void this.remove(vault);
-        }).open();
-      };
     }
   }
 
@@ -858,21 +1040,89 @@ class VaultManageModal extends Modal {
   }
 
   private async remove(vault: VaultStat): Promise<void> {
+    if (this.deleting.has(vault.id)) return;
+    const wasCurrent = this.plugin.settings.boundVaultId === vault.id;
+    this.deleting.add(vault.id);
+    this.render(this.vaults);
     try {
       const token = this.plugin.settings.apiToken.trim();
       if (!token) throw new Error(t("needLogin"));
       await new SyncClient(resolveSyncHost(this.plugin.settings.host), token).deleteVault(vault.id);
-      if (this.plugin.settings.boundVaultId === vault.id) {
+      if (wasCurrent) {
         const accountId = this.plugin.settings.accountId;
         if (accountId) delete this.plugin.settings.vaultBindings[accountId];
         this.plugin.clearBinding();
+        this.plugin.clearFileIndex();
         await this.plugin.saveSettings();
+        this.plugin.refreshRibbon();
       }
       new Notice(t("deleteVaultDone", { name: vault.name }));
       this.done();
-      await this.load();
+      if (wasCurrent) {
+        this.close();
+        promptBind(this.plugin);
+      } else {
+        await this.load();
+      }
     } catch (error) {
       new Notice(error instanceof Error ? error.message : t("syncFailed"));
+    } finally {
+      this.deleting.delete(vault.id);
+      if (!wasCurrent && this.contentEl.isShown()) this.render(this.vaults);
+    }
+  }
+}
+
+class NewVaultModal extends Modal {
+  private busy = false;
+  private nameInput: HTMLInputElement | null = null;
+
+  constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText(t("newVaultTitle"));
+    this.contentEl.createEl("p", { text: t("newVaultDesc"), cls: "inkwell-status-line" });
+    this.nameInput = this.contentEl.createEl("input", { type: "text" });
+    this.nameInput.value = this.plugin.app.vault.getName();
+    this.nameInput.placeholder = t("newVaultPlaceholder");
+    this.nameInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void this.create();
+      }
+    });
+    const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
+    const create = actions.createEl("button", { text: t("newVaultCreate"), cls: "mod-cta" });
+    create.onclick = () => { void this.create(); };
+    const cancel = actions.createEl("button", { text: t("cancel") });
+    cancel.onclick = () => this.close();
+  }
+
+  private async create(): Promise<void> {
+    if (this.busy) return;
+    const name = (this.nameInput?.value ?? "").trim();
+    if (!name || /[\u0000-\u001f\u007f\\/]/.test(name) || name.length > 120) {
+      new Notice(t("badVaultName"));
+      return;
+    }
+    this.busy = true;
+    try {
+      const token = this.plugin.settings.apiToken.trim();
+      if (!token) throw new Error(t("needLogin"));
+      const remote = await new SyncClient(resolveSyncHost(this.plugin.settings.host), token).ensureVault(name, false, true);
+      if (!remote.id) throw new Error(t("needBind"));
+      await this.plugin.bindVault(remote.name, remote.encrypted, remote.id);
+      new Notice(t("rebindDone", { name: remote.name }));
+      this.plugin.refreshRibbon();
+      this.plugin.onAccountFilled?.(this.plugin.settings.accountId);
+      this.close();
+      this.done();
+      void this.plugin.syncNow(true);
+    } catch (error) {
+      this.busy = false;
+      new Notice(error instanceof DuplicateVaultError ? t("duplicateVault") : error instanceof Error ? error.message : t("needBind"));
     }
   }
 }
