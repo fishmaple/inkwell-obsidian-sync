@@ -1,7 +1,7 @@
 import { Modal, Notice, PluginSettingTab, Setting, setIcon, type App } from "obsidian";
 import { randomSecret } from "../shared/src/codec";
 import type { VaultStat } from "../shared/src/protocol";
-import { SyncClient, fetchHealth, openExternal, resolveSyncHost } from "./client";
+import { DuplicateVaultError, SyncClient, fetchHealth, openExternal, resolveSyncHost } from "./client";
 import { BUSINESS_SERVER_HOST, OFFICIAL_WEBSITE, OPEN_SOURCE_REPO, hostForServerKind, type ServerKind } from "./server-mode";
 import { t } from "./i18n";
 import { canSealSecrets } from "./local-secret";
@@ -712,6 +712,7 @@ class SyncSettingsModal extends Modal {
   onOpen(): void {
     this.groupButtons = [];
     this.modalEl.addClass("inkwell-live-modal");
+    this.containerEl.querySelectorAll(".modal-close-button").forEach((button) => button.remove());
     const close = this.modalEl.createEl("button", {
       cls: "inkwell-modal-close",
       attr: { "aria-label": t("close") },
@@ -816,26 +817,40 @@ class SyncSettingsModal extends Modal {
     this.contentEl.createEl("h3", { text: t("excludePatterns") });
     this.contentEl.createEl("p", { text: t("excludePatternsDesc"), cls: "inkwell-status-line" });
     const excludeAdd = this.contentEl.createDiv({ cls: "inkwell-exclude-add" });
-    const folderSelect = excludeAdd.createEl("select", {
-      cls: "inkwell-folder-select",
-      attr: { "aria-label": t("excludeChooseFolder") },
+    const excludeInput = excludeAdd.createEl("input", {
+      type: "text",
+      cls: "inkwell-exclude-input",
+      attr: {
+        list: "inkwell-exclude-suggestions",
+        "aria-label": t("excludeAddPlaceholder"),
+      },
     });
-    folderSelect.createEl("option", { text: t("excludeChooseFolder"), value: "" });
+    excludeInput.placeholder = t("excludeAddPlaceholder");
+    const suggestions = this.contentEl.createEl("datalist", { attr: { id: "inkwell-exclude-suggestions" } });
     const folders = this.app.vault.getAllFolders(false)
-      .map((folder) => folder.path)
-      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")))
-      .sort((a, b) => a.localeCompare(b));
-    for (const path of folders) folderSelect.createEl("option", { text: path, value: path });
-    const addFolder = excludeAdd.createEl("button", { text: t("excludeAdd") });
-    addFolder.onclick = () => {
-      const path = folderSelect.value.trim();
-      if (!path) return;
-      const exists = this.excludePatterns.some((pattern) => pattern.replace(/^\/+|\/+$/g, "") === path);
-      if (!exists) this.excludePatterns.push(`${path}/`);
-      folderSelect.value = "";
+      .map((folder) => `${folder.path}/`)
+      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")));
+    const files = this.app.vault.getFiles()
+      .map((file) => file.path)
+      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")));
+    for (const value of [...folders, ...files].sort((a, b) => a.localeCompare(b)).slice(0, 4000)) {
+      suggestions.createEl("option", { value });
+    }
+    const addPattern = () => {
+      const pattern = excludeInput.value.trim();
+      if (!pattern) return;
+      if (!this.excludePatterns.includes(pattern)) this.excludePatterns.push(pattern);
+      excludeInput.value = "";
       this.renderExcludePatterns();
       this.scheduleSave();
     };
+    const addButton = excludeAdd.createEl("button", { text: t("excludeAdd") });
+    addButton.onclick = addPattern;
+    excludeInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      addPattern();
+    });
     this.excludeBox = this.contentEl.createDiv({ cls: "inkwell-exclude-list" });
     this.renderExcludePatterns();
   }
@@ -963,37 +978,57 @@ class VaultManageModal extends Modal {
   private render(vaults: VaultStat[]): void {
     this.vaults = vaults;
     this.contentEl.empty();
+    const toolbar = this.contentEl.createDiv({ cls: "inkwell-actions" });
+    const newVault = toolbar.createEl("button", { text: t("newVaultAndBind"), cls: "mod-cta" });
+    newVault.onclick = () => {
+      this.close();
+      this.done();
+      new NewVaultModal(this.app, this.plugin, this.done).open();
+    };
+    const switchVault = toolbar.createEl("button", { text: t("switchVault") });
+    switchVault.onclick = () => {
+      this.close();
+      this.done();
+      promptBind(this.plugin);
+    };
     if (vaults.length === 0) {
       this.contentEl.createEl("p", { text: t("manageVaultsEmpty") });
-      return;
-    }
-    const list = this.contentEl.createDiv({ cls: "inkwell-vaults" });
-    for (const vault of vaults) {
-      const current = hasActiveBinding(this.plugin.settings) && vault.id === this.plugin.settings.boundVaultId;
-      const row = list.createDiv({ cls: "inkwell-vault" });
-      row.createEl("div", { text: current ? `${vault.name} · ${t("currentRemote")}` : vault.name });
-      row.createEl("div", {
-        text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) })} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
-        cls: "inkwell-status-line",
-      });
-      const actions = row.createDiv({ cls: "inkwell-actions" });
-      if (!current) {
-        const rebind = actions.createEl("button", { text: t("rebind") });
-        rebind.onclick = () => {
-          new RebindConfirm(this.app, vault.name, (ok) => {
-            if (ok) void this.rebind(vault);
+    } else {
+      const list = this.contentEl.createDiv({ cls: "inkwell-vaults" });
+      for (const vault of vaults) {
+        const current = hasActiveBinding(this.plugin.settings) && vault.id === this.plugin.settings.boundVaultId;
+        const row = list.createDiv({ cls: "inkwell-vault" });
+        row.createEl("div", { text: current ? `${vault.name} · ${t("currentRemote")}` : vault.name });
+        row.createEl("div", {
+          text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) })} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
+          cls: "inkwell-status-line",
+        });
+        const actions = row.createDiv({ cls: "inkwell-actions" });
+        if (current) {
+          const rebind = actions.createEl("button", { text: t("switchVaultCurrent") });
+          rebind.onclick = () => {
+            this.close();
+            this.done();
+            promptBind(this.plugin);
+          };
+        } else {
+          const rebind = actions.createEl("button", { text: t("rebind") });
+          rebind.onclick = () => {
+            new RebindConfirm(this.app, vault.name, (ok) => {
+              if (ok) void this.rebind(vault);
+            }).open();
+          };
+        }
+        const busy = this.deleting.has(vault.id);
+        const remove = actions.createEl("button", { text: busy ? t("deletingVault") : t("deleteVault"), cls: "mod-warning" });
+        remove.disabled = busy;
+        remove.onclick = () => {
+          if (this.deleting.has(vault.id)) return;
+          new DeleteVaultConfirm(this.app, vault.name, (ok) => {
+            if (ok) void this.remove(vault);
           }).open();
         };
       }
-      const busy = this.deleting.has(vault.id);
-      const remove = actions.createEl("button", { text: busy ? t("deletingVault") : t("deleteVault"), cls: "mod-warning" });
-      remove.disabled = busy;
-      remove.onclick = () => {
-        if (this.deleting.has(vault.id)) return;
-        new DeleteVaultConfirm(this.app, vault.name, (ok) => {
-          if (ok) void this.remove(vault);
-        }).open();
-      };
     }
   }
 
@@ -1034,6 +1069,60 @@ class VaultManageModal extends Modal {
     } finally {
       this.deleting.delete(vault.id);
       if (!wasCurrent && this.contentEl.isShown()) this.render(this.vaults);
+    }
+  }
+}
+
+class NewVaultModal extends Modal {
+  private busy = false;
+  private nameInput: HTMLInputElement | null = null;
+
+  constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText(t("newVaultTitle"));
+    this.contentEl.createEl("p", { text: t("newVaultDesc"), cls: "inkwell-status-line" });
+    this.nameInput = this.contentEl.createEl("input", { type: "text" });
+    this.nameInput.value = this.plugin.app.vault.getName();
+    this.nameInput.placeholder = t("newVaultPlaceholder");
+    this.nameInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        void this.create();
+      }
+    });
+    const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
+    const create = actions.createEl("button", { text: t("newVaultCreate"), cls: "mod-cta" });
+    create.onclick = () => { void this.create(); };
+    const cancel = actions.createEl("button", { text: t("cancel") });
+    cancel.onclick = () => this.close();
+  }
+
+  private async create(): Promise<void> {
+    if (this.busy) return;
+    const name = (this.nameInput?.value ?? "").trim();
+    if (!name || /[\u0000-\u001f\u007f\\/]/.test(name) || name.length > 120) {
+      new Notice(t("badVaultName"));
+      return;
+    }
+    this.busy = true;
+    try {
+      const token = this.plugin.settings.apiToken.trim();
+      if (!token) throw new Error(t("needLogin"));
+      const remote = await new SyncClient(resolveSyncHost(this.plugin.settings.host), token).ensureVault(name, false, true);
+      if (!remote.id) throw new Error(t("needBind"));
+      await this.plugin.bindVault(remote.name, remote.encrypted, remote.id);
+      new Notice(t("rebindDone", { name: remote.name }));
+      this.plugin.refreshRibbon();
+      this.plugin.onAccountFilled?.(this.plugin.settings.accountId);
+      this.close();
+      this.done();
+      void this.plugin.syncNow(true);
+    } catch (error) {
+      this.busy = false;
+      new Notice(error instanceof DuplicateVaultError ? t("duplicateVault") : error instanceof Error ? error.message : t("needBind"));
     }
   }
 }

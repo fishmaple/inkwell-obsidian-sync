@@ -240,6 +240,7 @@
 
 .inkwell-sync-modal {
   line-height: 1.45;
+  padding: 12px 26px 26px;
 }
 
 .inkwell-sync-modal h3 {
@@ -340,7 +341,8 @@
   margin: 8px 0 12px;
 }
 
-.inkwell-exclude-add select {
+.inkwell-exclude-add select,
+.inkwell-exclude-add input {
   flex: 1;
   min-width: 0;
 }

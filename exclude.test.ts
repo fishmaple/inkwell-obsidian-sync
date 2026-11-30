@@ -18,3 +18,15 @@ test("keeps glob matching for files and folders", () => {
   assert.equal(excludedPath("notes/keep.md", ["tmp-*"]), false);
   assert.equal(excludedPath("a/b/c.txt", ["b/"]), false);
 });
+
+test("plain keywords match anywhere in the path", () => {
+  assert.equal(excludedPath("notes/mytmp.md", ["tmp"]), true);
+  assert.equal(excludedPath("archive/old/a.md", ["archive"]), true);
+  assert.equal(excludedPath("notes/keep.md", ["tmp"]), false);
+});
+
+test("wildcards still match only the requested shapes", () => {
+  assert.equal(excludedPath("notes/a.tmp", ["*.tmp"]), true);
+  assert.equal(excludedPath("notes/a.md", ["*.tmp"]), false);
+  assert.equal(excludedPath("notes/draft-1.md", ["draft-*"]), true);
+});
