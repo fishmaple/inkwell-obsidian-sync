@@ -482,6 +482,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const uploadWork = async () => {
     let uploadError: Error | null = null;
     for (const batch of chunk(uploadEntries, ready.batchSize)) {
+      console.log(`[inkwell][perf] upload batch start files=${batch.length} queued=${uploads.length} total=${total}`);
       const prepared = await runPoolMap(batch, parallel, async (entry) => ({
         entry,
         prepared: await prepareUpload(ready, entry.input, () => {
@@ -489,7 +490,9 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
           plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
         }),
       }));
+      const putBatchStarted = Date.now();
       const outcomes = await ready.client.putObjects(prepared.map((item) => item.prepared.request), parallel);
+      console.log(`[inkwell][perf] upload batch PUTs complete files=${batch.length} ms=${Date.now() - putBatchStarted}`);
       const byFile = new Map(prepared.map((item) => [item.prepared.request.fileId, item]));
       for (const outcome of outcomes) {
         const item = byFile.get(outcome.fileId);
@@ -803,6 +806,7 @@ async function prepareUpload(
       sha256: sha256Hex(content),
       content,
       commit,
+      label: input.path,
       inline: input.inline ?? isInlineObsidianConfigPath(input.path),
       onUploaded,
     },

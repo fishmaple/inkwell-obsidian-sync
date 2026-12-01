@@ -87,6 +87,8 @@ export interface BatchUploadRequest {
   sha256: string;
   content: string;
   commit: Record<string, unknown>;
+  /** Human-readable path for local diagnostics; never sent to the server. */
+  label?: string;
   /** Keep small config files in the server database instead of object storage. */
   inline?: boolean;
   onUploaded?: () => void;
@@ -231,14 +233,15 @@ export class SyncClient {
       const upload = uploads.get(item.fileId);
       if (!upload) return;
       const putStarted = Date.now();
+      const label = item.label ?? item.fileId.slice(0, 12);
       const heartbeat = window.setInterval(() => {
-        console.warn(`[inkwell][perf] upload still running file=${item.fileId.slice(0, 12)} bytes=${item.bytes} elapsed=${Math.round((Date.now() - putStarted) / 1000)}s`);
+        console.warn(`[inkwell][perf] upload still running path=${label} bytes=${item.bytes} elapsed=${Math.round((Date.now() - putStarted) / 1000)}s`);
       }, 15_000);
       try {
         const sent = await transfer("PUT", upload.url, item.content, upload.headers);
         const putMs = Date.now() - putStarted;
         if (putMs >= 5_000) {
-          console.log(`[inkwell][perf] slow PUT file=${item.fileId.slice(0, 12)} bytes=${item.bytes} ms=${putMs}`);
+          console.log(`[inkwell][perf] slow PUT path=${label} bytes=${item.bytes} ms=${putMs}`);
         }
         if (sent.status >= 400) {
           outcomes.set(item.fileId, { fileId: item.fileId, error: new Error(errorMessage(sent)) });
@@ -246,7 +249,7 @@ export class SyncClient {
         }
         item.onUploaded?.();
       } catch (error) {
-        console.warn(`[inkwell] upload failed file=${item.fileId.slice(0, 12)} bytes=${item.bytes}`, error);
+        console.warn(`[inkwell] upload failed path=${label} bytes=${item.bytes}`, error);
         outcomes.set(item.fileId, { fileId: item.fileId, error: error instanceof Error ? error : new Error(String(error)) });
       } finally {
         window.clearInterval(heartbeat);
