@@ -21,6 +21,8 @@ import type InkwellPlugin from "./main";
 export class InkwellSettingTab extends PluginSettingTab {
   private keyInput: HTMLInputElement | null = null;
   private statusEl: HTMLElement | null = null;
+  private progressEl: HTMLElement | null = null;
+  private progressTimer: number | null = null;
   private loginKey = "";
   private pairingCode = "";
 
@@ -30,6 +32,10 @@ export class InkwellSettingTab extends PluginSettingTab {
 
   display(): void {
     const { containerEl } = this;
+    if (this.progressTimer !== null) {
+      window.clearInterval(this.progressTimer);
+      this.progressTimer = null;
+    }
     containerEl.empty();
     containerEl.createEl("h2", { text: t("title") });
     if (!canSealSecrets()) containerEl.createEl("p", { text: t("secretsPlain"), cls: "inkwell-status-line" });
@@ -293,6 +299,7 @@ export class InkwellSettingTab extends PluginSettingTab {
     this.statusEl.setText(this.plugin.settings.lastSyncSummary || t("notSynced"));
     this.plugin.onStatus = (text) => {
       this.statusEl?.setText(text);
+      this.renderProgress();
     };
     this.plugin.onAccountFilled = () => {
       this.display();
@@ -304,10 +311,77 @@ export class InkwellSettingTab extends PluginSettingTab {
       .addButton((button) => {
         button.setButtonText(t("openWebsite")).onClick(() => openExternal(OFFICIAL_WEBSITE));
       });
+
+    this.progressEl = containerEl.createDiv({ cls: "inkwell-progress-card" });
+    this.plugin.onProgress = () => {
+      this.renderProgress();
+      this.ensureProgressTimer();
+    };
+    this.renderProgress();
+    this.ensureProgressTimer();
+  }
+
+  private ensureProgressTimer(): void {
+    const syncing = this.plugin.isSyncing();
+    if (syncing && this.progressTimer === null) {
+      this.progressTimer = window.setInterval(() => this.renderProgress(), 1000);
+    } else if (!syncing && this.progressTimer !== null) {
+      window.clearInterval(this.progressTimer);
+      this.progressTimer = null;
+    }
+  }
+
+  private renderProgress(): void {
+    if (!this.progressEl) return;
+    this.progressEl.empty();
+    const syncing = this.plugin.isSyncing();
+    const progress = this.plugin.currentSyncProgress();
+    const error = syncing ? null : this.plugin.lastSyncError();
+    this.progressEl.createDiv({
+      cls: "inkwell-progress-title",
+      text: syncing ? t("syncProgressTitle") : error ? t("lastSyncErrorTitle") : t("lastSyncTitle"),
+    });
+    if (syncing) {
+      this.progressEl.createDiv({ cls: "inkwell-progress-text", text: progress?.text ?? t("syncingNow") });
+      if (progress && progress.total > 0) {
+        const percent = Math.max(0, Math.min(100, Math.round((progress.done / progress.total) * 100)));
+        const bar = this.progressEl.createDiv({ cls: "inkwell-progress-bar" });
+        bar.createDiv({ cls: "inkwell-progress-fill" }).style.width = `${percent}%`;
+        const note = this.progressEl.createDiv({ cls: "inkwell-progress-note" });
+        note.createSpan({ text: `${percent}%` });
+        if (progress.startedAt > 0) {
+          note.createSpan({ text: t("syncElapsed", { time: formatDuration(Date.now() - progress.startedAt) }) });
+        }
+      } else {
+        this.progressEl.createDiv({
+          cls: "inkwell-progress-note",
+          text: t("syncElapsed", { time: formatDuration(progress?.startedAt ? Date.now() - progress.startedAt : 0) }),
+        });
+      }
+    } else if (error) {
+      this.progressEl.createDiv({ cls: "inkwell-progress-text inkwell-progress-error", text: error });
+    } else {
+      this.progressEl.createDiv({
+        cls: "inkwell-progress-text",
+        text: this.plugin.settings.lastSyncSummary || t("notSynced"),
+      });
+      if (this.plugin.settings.lastSyncAt) {
+        this.progressEl.createDiv({
+          cls: "inkwell-progress-note",
+          text: t("lastSyncAt", { time: formatStamp(this.plugin.settings.lastSyncAt) }),
+        });
+      }
+    }
   }
 
   hide(): void {
+    if (this.progressTimer !== null) {
+      window.clearInterval(this.progressTimer);
+      this.progressTimer = null;
+    }
+    this.progressEl = null;
     this.plugin.onStatus = undefined;
+    this.plugin.onProgress = undefined;
     this.plugin.onAccountFilled = undefined;
     this.plugin.onSyncMeta = undefined;
     super.hide();
@@ -1168,6 +1242,13 @@ class DeleteVaultConfirm extends Modal {
     this.choose(ok);
     this.close();
   }
+}
+
+function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 function formatBytes(value: number): string {

@@ -144,8 +144,14 @@ const DEFAULT_SETTINGS: SyncSettings = {
 export default class InkwellPlugin extends Plugin {
   settings: SyncSettings = structuredClone(DEFAULT_SETTINGS);
   onStatus?: (text: string) => void;
+  onProgress?: () => void;
   private progressNotice: Notice | null = null;
   private progressAt = 0;
+  private progressText: string | null = null;
+  private progressDone = 0;
+  private progressTotal = 0;
+  private progressStartedAt = 0;
+  private lastSyncErrorText: string | null = null;
   private syncing = false;
   private pending = false;
   private pendingPull = false;
@@ -594,6 +600,14 @@ export default class InkwellPlugin extends Plugin {
    */
   showProgress(text: string): void {
     const now = Date.now();
+    if (this.progressText === null) this.progressStartedAt = now;
+    this.progressText = text;
+    const match = /(\d+)\s*\/\s*(\d+)/.exec(text);
+    if (match) {
+      this.progressDone = Number(match[1]);
+      this.progressTotal = Number(match[2]);
+    }
+    this.onProgress?.();
     if (!this.progressNotice) {
       this.progressNotice = new Notice(text, 0);
       this.progressAt = now;
@@ -604,10 +618,34 @@ export default class InkwellPlugin extends Plugin {
     this.progressNotice.noticeEl.textContent = text;
   }
 
+  currentSyncProgress(): { text: string; done: number; total: number; startedAt: number } | null {
+    return this.progressText === null
+      ? null
+      : {
+        text: this.progressText,
+        done: this.progressDone,
+        total: this.progressTotal,
+        startedAt: this.progressStartedAt,
+      };
+  }
+
+  isSyncing(): boolean {
+    return this.syncing;
+  }
+
+  lastSyncError(): string | null {
+    return this.lastSyncErrorText;
+  }
+
   hideProgress(): void {
     this.progressNotice?.hide();
     this.progressNotice = null;
     this.progressAt = 0;
+    this.progressText = null;
+    this.progressDone = 0;
+    this.progressTotal = 0;
+    this.progressStartedAt = 0;
+    this.onProgress?.();
   }
 
   setStatus(text: string, target: "all" | "settings" = "all"): void {
@@ -617,6 +655,7 @@ export default class InkwellPlugin extends Plugin {
       this.statusBar?.removeClass("is-pending-pull");
     }
     this.onStatus?.(text);
+    this.onProgress?.();
   }
 
   /** Write this vault's login over the shared file. Does nothing when logged out. */
@@ -787,6 +826,7 @@ export default class InkwellPlugin extends Plugin {
       return false;
     }
     this.settings.lastSyncAt = Date.now();
+    this.lastSyncErrorText = null;
     this.onSyncMeta?.();
     this.syncing = true;
     this.setStatus(intent === "pull" ? t("pullingNow") : t("syncingNow"));
@@ -794,6 +834,7 @@ export default class InkwellPlugin extends Plugin {
     const pendingBefore = this.settings.pendingPullCount;
     try {
       const summary = await pushVault(this, manual ? "manual" : "auto", pass);
+      this.lastSyncErrorText = null;
       this.setStatus(summary, "settings");
       if (manual) new Notice(summary);
       if (shouldNoticePendingPull({
@@ -811,6 +852,7 @@ export default class InkwellPlugin extends Plugin {
         await this.saveSettings();
       }
       const message = error instanceof Error ? error.message : t("syncFailed");
+      this.lastSyncErrorText = message;
       if (/remote vault does not exist|vault does not exist/i.test(message)) {
         const accountId = this.settings.accountId;
         if (accountId) delete this.settings.vaultBindings[accountId];
@@ -818,6 +860,7 @@ export default class InkwellPlugin extends Plugin {
         this.clearFileIndex();
         await this.saveSettings();
         this.refreshRibbon();
+        this.lastSyncErrorText = t("remoteVaultMissing");
         this.setStatus(t("notSynced"), "settings");
         new Notice(t("remoteVaultMissing"), 10000);
         if (manual) promptBind(this);
@@ -829,6 +872,7 @@ export default class InkwellPlugin extends Plugin {
     } finally {
       this.hideProgress();
       this.syncing = false;
+      this.onProgress?.();
       this.refreshLiveStatus();
       this.followQueued();
     }

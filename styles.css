@@ -415,3 +415,58 @@
 .inkwell-exclude-remove:hover {
   background: var(--background-modifier-error-hover);
 }
+
+.inkwell-progress-card {
+  margin: 22px 0 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  background: var(--background-secondary);
+}
+
+.inkwell-progress-title {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.inkwell-progress-text {
+  margin-top: 8px;
+  color: var(--text-normal);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.inkwell-progress-error,
+.inkwell-progress-text.inkwell-progress-error {
+  color: var(--text-error);
+  font-weight: 500;
+}
+
+.inkwell-progress-bar {
+  height: 6px;
+  margin: 10px 0 8px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--background-modifier-border);
+}
+
+.inkwell-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--interactive-accent);
+  transition: width .2s ease;
+}
+
+.inkwell-progress-note {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
