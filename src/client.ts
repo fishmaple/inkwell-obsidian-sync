@@ -197,6 +197,7 @@ export class SyncClient {
     if (requests.length === 0) return [];
     const first = requests[0];
     const vault = String(first.commit.vaultId ?? first.commit.vault ?? "");
+    const urlStarted = Date.now();
     const listed = await this.urlList(vault, {
       uploads: requests.map((item) => ({
         fileId: item.fileId,
@@ -206,6 +207,9 @@ export class SyncClient {
         inline: item.inline === true,
       })),
     });
+    if (requests.length >= 20) {
+      console.log(`[inkwell][perf] batch urls files=${requests.length} ms=${Date.now() - urlStarted}`);
+    }
     const conflicts = new Map(listed.conflicts.map((item) => [item.fileId, item]));
     const uploads = new Map(listed.uploads.map((item) => [item.fileId, item]));
     const outcomes = new Map<string, BatchUploadOutcome>();
@@ -226,19 +230,31 @@ export class SyncClient {
     await runPoolMap(pending, concurrency, async (item) => {
       const upload = uploads.get(item.fileId);
       if (!upload) return;
+      const putStarted = Date.now();
+      const heartbeat = window.setInterval(() => {
+        console.warn(`[inkwell][perf] upload still running file=${item.fileId.slice(0, 12)} bytes=${item.bytes} elapsed=${Math.round((Date.now() - putStarted) / 1000)}s`);
+      }, 15_000);
       try {
         const sent = await transfer("PUT", upload.url, item.content, upload.headers);
+        const putMs = Date.now() - putStarted;
+        if (putMs >= 5_000) {
+          console.log(`[inkwell][perf] slow PUT file=${item.fileId.slice(0, 12)} bytes=${item.bytes} ms=${putMs}`);
+        }
         if (sent.status >= 400) {
           outcomes.set(item.fileId, { fileId: item.fileId, error: new Error(errorMessage(sent)) });
           return;
         }
         item.onUploaded?.();
       } catch (error) {
+        console.warn(`[inkwell] upload failed file=${item.fileId.slice(0, 12)} bytes=${item.bytes}`, error);
         outcomes.set(item.fileId, { fileId: item.fileId, error: error instanceof Error ? error : new Error(String(error)) });
+      } finally {
+        window.clearInterval(heartbeat);
       }
     });
     const committed = requests.filter((item) => !outcomes.has(item.fileId));
     if (committed.length === 0) return finalOutcomes(requests, outcomes);
+    const commitStarted = Date.now();
     const response = await send("POST", `${this.host}/api/v1/objects/commit-batch`, {
       authorization: `Bearer ${this.token}`,
       "content-type": "application/json; charset=utf-8",
@@ -248,6 +264,9 @@ export class SyncClient {
         body: { ...item.commit, blobBytes: item.bytes },
       })),
     }), this.onRetry);
+    if (Date.now() - commitStarted >= 2_000) {
+      console.log(`[inkwell][perf] batch commit files=${committed.length} ms=${Date.now() - commitStarted}`);
+    }
     if (response.status === 401) throw new SessionExpiredError();
     if (response.status >= 400) {
       const message = errorMessage(response);

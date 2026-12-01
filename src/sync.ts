@@ -526,7 +526,8 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
             );
           }
         } else {
-          uploadError ??= outcome.error;
+          console.warn(`[inkwell] upload failed path=${input.path}`, outcome.error);
+          uploadError ??= new Error(t("uploadFailedFile", { path: input.path, message: outcome.error.message }));
         }
       }
       plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
