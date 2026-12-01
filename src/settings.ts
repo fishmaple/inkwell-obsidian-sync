@@ -829,13 +829,27 @@ class SyncSettingsModal extends Modal {
     const suggestions = this.contentEl.createEl("datalist", { attr: { id: "inkwell-exclude-suggestions" } });
     const folders = this.app.vault.getAllFolders(false)
       .map((folder) => `${folder.path}/`)
-      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")));
+      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")))
+      .sort((a, b) => a.localeCompare(b));
     const files = this.app.vault.getFiles()
       .map((file) => file.path)
-      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")));
-    for (const value of [...folders, ...files].sort((a, b) => a.localeCompare(b)).slice(0, 4000)) {
-      suggestions.createEl("option", { value });
-    }
+      .filter((path) => path && !path.split("/").some((part) => part.startsWith(".")))
+      .sort((a, b) => a.localeCompare(b));
+    const renderSuggestions = (query: string) => {
+      suggestions.empty();
+      for (const value of folders) suggestions.createEl("option", { value });
+      const needle = query.trim().toLowerCase();
+      if (!needle) return;
+      let shown = 0;
+      for (const value of files) {
+        if (!value.toLowerCase().includes(needle)) continue;
+        suggestions.createEl("option", { value });
+        shown += 1;
+        if (shown >= 500) break;
+      }
+    };
+    renderSuggestions("");
+    excludeInput.addEventListener("input", () => renderSuggestions(excludeInput.value));
     const addPattern = () => {
       const pattern = excludeInput.value.trim();
       if (!pattern) return;
