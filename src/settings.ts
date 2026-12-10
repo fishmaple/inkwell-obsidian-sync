@@ -1224,7 +1224,7 @@ class NewVaultModal extends Modal {
   }
 
   onClose(): void {
-    if (!this.settled) this.onBack();
+    if (!this.settled) window.setTimeout(() => this.onBack(), 0);
   }
 
   private async create(): Promise<void> {
