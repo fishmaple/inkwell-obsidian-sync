@@ -347,7 +347,8 @@
 
 .inkwell-vault-toolbar {
   justify-content: center;
-  margin: 4px 0 20px;
+  gap: 32px;
+  margin: 8px 0 28px;
 }
 
 .inkwell-vault-list-title {
