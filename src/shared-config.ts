@@ -13,6 +13,8 @@ export interface SharedSyncConfig {
 }
 
 const FILE = "inkwell.json";
+/** Bumped when the shared account becomes authoritative across all vaults. */
+export const SHARED_CONFIG_VERSION = 2;
 
 export type SharedWriteMode = "seed" | "replace";
 
@@ -61,16 +63,17 @@ export function sharedConfigProblem(): boolean {
   return isDesktopApp() && !obsidianConfigDir();
 }
 
-export function readSharedConfig(): { config: Partial<SharedSyncConfig> | null; hadPlaintext: boolean } {
-  if (!isDesktopApp()) return { config: null, hadPlaintext: false };
+export function readSharedConfig(): { config: Partial<SharedSyncConfig> | null; hadPlaintext: boolean; exists: boolean; version: number } {
+  if (!isDesktopApp()) return { config: null, hadPlaintext: false, exists: false, version: 0 };
   const dir = obsidianConfigDir();
   if (!dir) {
     warnMissingObsidianConfig();
-    return { config: null, hadPlaintext: false };
+    return { config: null, hadPlaintext: false, exists: false, version: 0 };
   }
   try {
     const parsed = JSON.parse(node().readText(node().join(dir, FILE))) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return { config: null, hadPlaintext: false };
+    if (!parsed || typeof parsed !== "object") return { config: null, hadPlaintext: false, exists: true, version: 0 };
+    const version = typeof parsed.version === "number" && Number.isSafeInteger(parsed.version) ? parsed.version : 0;
     const hadPlaintext = typeof parsed.apiToken === "string" || typeof parsed.secretKey === "string";
     const config: Partial<SharedSyncConfig> = {};
     if (typeof parsed.host === "string") config.host = parsed.host;
@@ -82,9 +85,9 @@ export function readSharedConfig(): { config: Partial<SharedSyncConfig> | null; 
     const secretKey = openLocal(parsed.secretKeyBox) || (typeof parsed.secretKey === "string" ? parsed.secretKey : "");
     if (apiToken) config.apiToken = apiToken;
     if (secretKey) config.secretKey = secretKey;
-    return { config, hadPlaintext };
+    return { config, hadPlaintext, exists: true, version };
   } catch {
-    return { config: null, hadPlaintext: false };
+    return { config: null, hadPlaintext: false, exists: false, version: 0 };
   }
 }
 
@@ -131,6 +134,7 @@ export function writeSharedConfig(config: SharedSyncConfig, mode: SharedWriteMod
     next = copyShared(existing.config);
   }
   const body = {
+    version: SHARED_CONFIG_VERSION,
     host: next.host,
     accountId: next.accountId,
     loginCode: next.loginCode,

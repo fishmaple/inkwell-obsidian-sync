@@ -6,7 +6,7 @@ import { BUSINESS_SERVER_HOST, OFFICIAL_WEBSITE, OPEN_SOURCE_REPO, hostForServer
 import { t } from "./i18n";
 import { canSealSecrets } from "./local-secret";
 import { isDesktopApp } from "./obsidian-dir";
-import { readSharedConfig, sharedConfigProblem, vaultHasLogin } from "./shared-config";
+import { readSharedConfig, sharedConfigProblem } from "./shared-config";
 import { promptBind } from "./bind-prompt";
 import { wipePlaintextHistory } from "./history";
 import { clampAutoVersionLimit } from "../shared/src/history";
@@ -36,6 +36,7 @@ export class InkwellSettingTab extends PluginSettingTab {
       window.clearInterval(this.progressTimer);
       this.progressTimer = null;
     }
+    this.plugin.refreshDeviceLogin();
     containerEl.empty();
     containerEl.createEl("h2", { text: t("title") });
     if (!canSealSecrets()) containerEl.createEl("p", { text: t("secretsPlain"), cls: "inkwell-status-line" });
@@ -392,31 +393,12 @@ export class InkwellSettingTab extends PluginSettingTab {
   private renderSharedConfig(containerEl: HTMLElement): void {
     const available = isDesktopApp() && !sharedConfigProblem();
     if (!available) return;
-    const enabled = this.plugin.settings.sharedConfig;
     const shared = readSharedConfig().config;
     const name = shared?.displayName || shared?.accountId || "";
-    const state = enabled
-      ? (name ? t("sharedConfigOn", { name }) : t("sharedConfigOnEmpty"))
-      : t("sharedConfigOff");
+    const state = name ? t("sharedConfigOn", { name }) : t("sharedConfigOnEmpty");
     new Setting(containerEl)
       .setName(t("sharedConfig"))
-      .setDesc(`${t("sharedConfigDesc")}\n${state}`)
-      .addToggle((toggle) => {
-        toggle.setValue(enabled).onChange(async (value) => {
-          this.plugin.settings.sharedConfig = value;
-          let changed = false;
-          if (value) {
-            changed = vaultHasLogin(this.plugin.settings)
-              ? this.plugin.publishSharedLogin()
-              : this.plugin.useSharedLogin();
-          }
-          await this.plugin.saveSettings();
-          new Notice(value
-            ? (changed ? t("sharedConfigEnabled") : t("sharedConfigEnabledEmpty"))
-            : t("sharedConfigDisabled"));
-          this.display();
-        });
-      });
+      .setDesc(`${t("sharedConfigRequired")}\n${state}`);
   }
 
   private async refreshProfile(): Promise<void> {
@@ -456,6 +438,7 @@ export class InkwellSettingTab extends PluginSettingTab {
     this.plugin.settings.loginCode = "";
     this.plugin.settings.displayName = "";
     this.plugin.settings.encryptNotes = false;
+    this.plugin.publishDeviceLogin();
     await this.plugin.saveSettings();
     this.plugin.refreshRibbon();
     new Notice(t("loggedOut"));
@@ -501,6 +484,7 @@ export class InkwellSettingTab extends PluginSettingTab {
     this.plugin.settings.boundAccountId = "";
     this.plugin.settings.encryptNotes = false;
     this.plugin.settings.skipSharedLogin = true;
+    this.plugin.publishDeviceLogin();
     this.plugin.refreshRibbon();
     new Notice(t("serverChanged"));
   }

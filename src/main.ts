@@ -8,7 +8,7 @@ import { clampMaxFileBytes, clampNonNegative, clampTrashDays } from "./limits";
 import { offerGitignore } from "./gitignore-prompt";
 import { t } from "./i18n";
 import { openLocal, sealLocal } from "./local-secret";
-import { applySharedConfig, readSharedConfig, shouldAdoptSharedLogin, vaultHasLogin, writeSharedConfig } from "./shared-config";
+import { readSharedConfig, SHARED_CONFIG_VERSION, vaultHasLogin, writeSharedConfig, type SharedSyncConfig } from "./shared-config";
 import { resolveStoredServerChoice, type ServerKind } from "./server-mode";
 import { promptBind } from "./bind-prompt";
 import { hasActiveBinding } from "./binding";
@@ -290,11 +290,6 @@ export default class InkwellPlugin extends Plugin {
 
   async loadSettings(): Promise<void> {
     const stored = await this.loadData() as Record<string, unknown> | null;
-    const storedHadLoginField = stored != null && (
-      Object.prototype.hasOwnProperty.call(stored, "accountId")
-      || Object.prototype.hasOwnProperty.call(stored, "apiToken")
-      || Object.prototype.hasOwnProperty.call(stored, "apiTokenBox")
-    );
     const legacyPlain = Boolean(stored && (typeof stored.secretKey === "string" || typeof stored.apiToken === "string"));
     const secretKey = openLocal(stored?.secretKeyBox) || (typeof stored?.secretKey === "string" ? stored.secretKey : "");
     const apiToken = openLocal(stored?.apiTokenBox) || (typeof stored?.apiToken === "string" ? stored.apiToken : "");
@@ -359,16 +354,21 @@ export default class InkwellPlugin extends Plugin {
       : null;
     this.settings.boundVaultId = typeof rest.boundVaultId === "string" ? rest.boundVaultId : "";
     this.settings.vaultBindings = normalizeBindings(rest.vaultBindings);
-    this.settings.sharedConfig = rest.sharedConfig !== false;
+    // One desktop shares one Inkwell account across every vault. The shared
+    // file is authoritative, so a stale vault cannot keep a second account.
+    this.settings.sharedConfig = true;
     const shared = readSharedConfig();
-    applySharedConfig(this.settings, shared.config, {
-      applyHost: this.settings.sharedConfig,
-      applyLogin: this.settings.sharedConfig && shouldAdoptSharedLogin({
-        hasLogin: vaultHasLogin(this.settings),
-        skipSharedLogin: this.settings.skipSharedLogin,
-        storedHadLoginField,
-      }),
-    });
+    let deviceChanged = false;
+    if (shared.exists && shared.version >= SHARED_CONFIG_VERSION) {
+      deviceChanged = this.adoptDeviceLogin(shared.config, true);
+    } else if (vaultHasLogin(this.settings)) {
+      // One-time migration: the first vault opened after upgrading keeps its
+      // current account and makes it the account for this whole device.
+      writeSharedConfig(this.settings, "replace");
+    } else if (shared.exists) {
+      deviceChanged = this.adoptDeviceLogin(shared.config, true);
+      writeSharedConfig(this.settings, "replace");
+    }
     const beforeHost = this.settings.host;
     const serverChoice = resolveStoredServerChoice({
       host: this.settings.host,
@@ -384,11 +384,13 @@ export default class InkwellPlugin extends Plugin {
       this.settings.boundAccountId = this.settings.accountId;
     }
     if (!hasActiveBinding(this.settings)) this.settings.encryptNotes = false;
-    if (legacyPlain || shared.hadPlaintext || migratedHost) await this.saveSettings();
+    if (legacyPlain || shared.hadPlaintext || migratedHost || deviceChanged) await this.saveSettings();
   }
 
   async saveSettings(): Promise<void> {
-    if (this.settings.sharedConfig) writeSharedConfig(this.settings, "replace");
+    if (this.settings.sharedConfig && this.canWriteShared()) {
+      writeSharedConfig(this.settings, "replace");
+    }
     const { secretKey, apiToken, ...rest } = this.settings;
     await this.saveData({
       ...rest,
@@ -465,6 +467,70 @@ export default class InkwellPlugin extends Plugin {
       this.clearBinding();
     }
     this.refreshRibbon();
+    if (this.settings.sharedConfig) this.publishDeviceLogin();
+  }
+
+  /** True when this vault's login can safely overwrite the shared device login. */
+  private canWriteShared(): boolean {
+    const shared = readSharedConfig();
+    if (!shared.exists) return true;
+    // A vault that is logged out must not erase the device login just because
+    // it saved an unrelated setting. Explicit logout writes the empty state.
+    if (!vaultHasLogin(this.settings)) return false;
+    if (!vaultHasLogin(shared.config)) return false;
+    return (shared.config?.accountId ?? "") === this.settings.accountId
+      && (shared.config?.apiToken ?? "") === this.settings.apiToken;
+  }
+
+  /**
+   * Copy the device login into this vault. The shared file wins over any
+   * account this vault saved previously, and an empty shared login logs every
+   * vault on this device out.
+   */
+  private adoptDeviceLogin(shared: Partial<SharedSyncConfig> | null, exists: boolean): boolean {
+    if (!this.settings.sharedConfig || !exists) return false;
+    if (!shared || !vaultHasLogin(shared)) {
+      if (!vaultHasLogin(this.settings)) return false;
+      this.setLogin("", "");
+      return true;
+    }
+    const sameLogin = (shared.accountId ?? "") === this.settings.accountId
+      && (shared.apiToken ?? "") === this.settings.apiToken;
+    const sameExtras = (!shared.host?.trim() || shared.host === this.settings.host)
+      && (!shared.accessToken || shared.accessToken === this.settings.accessToken)
+      && (!shared.secretKey || shared.secretKey === this.settings.secretKey);
+    if (sameLogin && sameExtras) return false;
+    if (shared.host?.trim()) this.settings.host = shared.host;
+    if (shared.accessToken) this.settings.accessToken = shared.accessToken;
+    if (shared.secretKey) this.settings.secretKey = shared.secretKey;
+    const previousAccount = this.settings.accountId;
+    this.setLogin(shared.accountId ?? "", shared.apiToken ?? "", shared.displayName ?? "", shared.loginCode ?? "");
+    if (previousAccount && previousAccount !== this.settings.accountId) {
+      new Notice(t("deviceAccountSwitched", {
+        name: shared.displayName || shared.accountId || "",
+      }));
+    }
+    return true;
+  }
+
+  /** Re-read the device account, for example before a sync or when settings open. */
+  refreshDeviceLogin(): boolean {
+    if (!this.settings.sharedConfig) return false;
+    const shared = readSharedConfig();
+    if (!shared.exists) {
+      if (vaultHasLogin(this.settings)) writeSharedConfig(this.settings, "replace");
+      return false;
+    }
+    if (shared.version < SHARED_CONFIG_VERSION) {
+      if (vaultHasLogin(this.settings)) {
+        writeSharedConfig(this.settings, "replace");
+        return false;
+      }
+      const changed = this.adoptDeviceLogin(shared.config, true);
+      if (changed) writeSharedConfig(this.settings, "replace");
+      return changed;
+    }
+    return this.adoptDeviceLogin(shared.config, true);
   }
 
   rememberBinding(accountId = this.settings.accountId): void {
@@ -698,9 +764,14 @@ export default class InkwellPlugin extends Plugin {
     this.onProgress?.();
   }
 
-  /** Write this vault's login over the shared file. Does nothing when logged out. */
-  publishSharedLogin(): boolean {
+  /** Write this vault's login over the shared file. The device account is authoritative. */
+  publishDeviceLogin(): boolean {
     return writeSharedConfig(this.settings, "replace");
+  }
+
+  /** Backwards-compatible alias for the old explicit "copy login" action. */
+  publishSharedLogin(): boolean {
+    return this.publishDeviceLogin();
   }
 
   /** Opt in to the shared login after this vault has logged out. */
@@ -850,6 +921,7 @@ export default class InkwellPlugin extends Plugin {
       }
       return false;
     }
+    this.refreshDeviceLogin();
     if (!this.settings.apiToken.trim()) {
       if (manual) new Notice(t("needLogin"));
       this.refreshLiveStatus();
