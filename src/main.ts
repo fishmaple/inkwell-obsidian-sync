@@ -1,5 +1,6 @@
 import { Notice, Plugin, TFile, type ObsidianProtocolData } from "obsidian";
 import { clampAutoVersionLimit } from "../shared/src/history";
+import { SyncCancelledError, type SyncRun } from "./cancel";
 import { normalizeCheckpointRetries, type CheckpointRetry } from "./checkpoint-retry";
 import { MIN_SECRET_LENGTH } from "../shared/src/protocol";
 import { SyncClient, SessionExpiredError, exchangeLogin, resolveSyncHost } from "./client";
@@ -153,6 +154,9 @@ export default class InkwellPlugin extends Plugin {
   private progressStartedAt = 0;
   private lastSyncErrorText: string | null = null;
   private syncing = false;
+  private syncEpoch = 0;
+  private syncAbort: AbortController | null = null;
+  private cancelRequested = false;
   private pending = false;
   private pendingPull = false;
   private loginToken = 0;
@@ -514,6 +518,7 @@ export default class InkwellPlugin extends Plugin {
   }
 
   async bindVault(name: string, encrypted: boolean, vaultId: string): Promise<void> {
+    this.cancelSync();
     const switched = this.settings.boundVaultId !== vaultId || this.settings.boundAccountId !== this.settings.accountId;
     if (switched || this.settings.encryptNotes !== encrypted) this.clearFileIndex();
     this.settings.boundVault = name;
@@ -631,6 +636,41 @@ export default class InkwellPlugin extends Plugin {
 
   isSyncing(): boolean {
     return this.syncing;
+  }
+
+  isCancelling(): boolean {
+    return this.syncing && this.cancelRequested;
+  }
+
+  /**
+   * Stop the current sync before it touches any more files or writes its index.
+   * Rebinding, unbinding, and deleting a vault all call this so an in-flight run
+   * cannot keep uploading to, or saving state for, the previous vault.
+   */
+  cancelSync(): void {
+    if (!this.syncing) return;
+    this.syncEpoch += 1;
+    this.syncAbort?.abort();
+    this.cancelRequested = true;
+    this.pending = false;
+    this.pendingPull = false;
+    this.hideProgress();
+    this.setStatus(t("cancellingSync"), "settings");
+  }
+
+  private beginSyncRun(): SyncRun {
+    this.syncEpoch += 1;
+    this.syncAbort = new AbortController();
+    this.cancelRequested = false;
+    return { id: this.syncEpoch, signal: this.syncAbort.signal };
+  }
+
+  private endSyncRun(run: SyncRun): void {
+    if (this.syncAbort?.signal === run.signal) this.syncAbort = null;
+  }
+
+  private isRunCancelled(run: SyncRun): boolean {
+    return run.signal.aborted || run.id !== this.syncEpoch;
   }
 
   lastSyncError(): string | null {
@@ -829,11 +869,12 @@ export default class InkwellPlugin extends Plugin {
     this.lastSyncErrorText = null;
     this.onSyncMeta?.();
     this.syncing = true;
+    const run = this.beginSyncRun();
     this.setStatus(intent === "pull" ? t("pullingNow") : t("syncingNow"));
     const pass = intent === "pull" ? passForPull(this.settings.syncMode) : passForSync(this.settings.syncMode);
     const pendingBefore = this.settings.pendingPullCount;
     try {
-      const summary = await pushVault(this, manual ? "manual" : "auto", pass);
+      const summary = await pushVault(this, manual ? "manual" : "auto", pass, run);
       this.lastSyncErrorText = null;
       this.setStatus(summary, "settings");
       if (manual) new Notice(summary);
@@ -847,6 +888,11 @@ export default class InkwellPlugin extends Plugin {
       }
       return true;
     } catch (error) {
+      if (error instanceof SyncCancelledError || this.isRunCancelled(run)) {
+        this.lastSyncErrorText = null;
+        this.setStatus(t("syncCanceled"), "settings");
+        return false;
+      }
       if (error instanceof SessionExpiredError) {
         this.setLogin("", "", "");
         await this.saveSettings();
@@ -870,7 +916,9 @@ export default class InkwellPlugin extends Plugin {
       new Notice(message, 8000);
       return false;
     } finally {
+      this.endSyncRun(run);
       this.hideProgress();
+      this.cancelRequested = false;
       this.syncing = false;
       this.onProgress?.();
       this.refreshLiveStatus();

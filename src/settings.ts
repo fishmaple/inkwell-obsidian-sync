@@ -342,7 +342,9 @@ export class InkwellSettingTab extends PluginSettingTab {
       text: syncing ? t("syncProgressTitle") : error ? t("lastSyncErrorTitle") : t("lastSyncTitle"),
     });
     if (syncing) {
-      this.progressEl.createDiv({ cls: "inkwell-progress-text", text: progress?.text ?? t("syncingNow") });
+      const cancelling = this.plugin.isCancelling();
+      this.progressEl.createDiv({ cls: "inkwell-progress-text", text: cancelling ? t("cancellingSync") : progress?.text ?? t("syncingNow") });
+      if (cancelling) return;
       if (progress && progress.total > 0) {
         const percent = Math.max(0, Math.min(100, Math.round((progress.done / progress.total) * 100)));
         const bar = this.progressEl.createDiv({ cls: "inkwell-progress-bar" });
@@ -786,7 +788,14 @@ class SyncSettingsModal extends Modal {
   onOpen(): void {
     this.groupButtons = [];
     this.modalEl.addClass("inkwell-live-modal");
-    this.containerEl.querySelectorAll(".modal-close-button").forEach((button) => button.remove());
+    this.containerEl.addClass("inkwell-live-modal-container");
+    const removeNativeClose = () => {
+      this.containerEl.querySelectorAll(".modal-header-button, .modal-close-button").forEach((button) => button.remove());
+    };
+    removeNativeClose();
+    // Obsidian may add its close button after onOpen; remove it once more on
+    // the next tick so only our single custom icon remains.
+    window.setTimeout(removeNativeClose, 0);
     const close = this.modalEl.createEl("button", {
       cls: "inkwell-modal-close",
       attr: { "aria-label": t("close") },
@@ -1066,19 +1075,25 @@ class VaultManageModal extends Modal {
   private render(vaults: VaultStat[]): void {
     this.vaults = vaults;
     this.contentEl.empty();
-    const toolbar = this.contentEl.createDiv({ cls: "inkwell-actions" });
+    const toolbar = this.contentEl.createDiv({ cls: "inkwell-actions inkwell-vault-toolbar" });
     const newVault = toolbar.createEl("button", { text: t("newVaultAndBind"), cls: "mod-cta" });
     newVault.onclick = () => {
       this.close();
-      this.done();
-      new NewVaultModal(this.app, this.plugin, this.done).open();
+      new NewVaultModal(this.app, this.plugin, this.done, () => {
+        new VaultManageModal(this.app, this.plugin, this.done).open();
+      }).open();
     };
-    const switchVault = toolbar.createEl("button", { text: t("switchVault") });
-    switchVault.onclick = () => {
-      this.close();
-      this.done();
-      promptBind(this.plugin);
+    const bound = hasActiveBinding(this.plugin.settings);
+    const unbind = toolbar.createEl("button", { text: t("unbind") });
+    unbind.disabled = !bound;
+    unbind.onclick = () => {
+      if (!hasActiveBinding(this.plugin.settings)) return;
+      const name = this.plugin.settings.boundVault;
+      new UnbindConfirm(this.app, name, (ok) => {
+        if (ok) void this.unbind();
+      }).open();
     };
+    this.contentEl.createEl("h3", { text: t("vaultListTitle"), cls: "inkwell-vault-list-title" });
     if (vaults.length === 0) {
       this.contentEl.createEl("p", { text: t("manageVaultsEmpty") });
     } else {
@@ -1127,9 +1142,23 @@ class VaultManageModal extends Modal {
     this.done();
   }
 
+  private async unbind(): Promise<void> {
+    this.plugin.cancelSync();
+    const accountId = this.plugin.settings.accountId;
+    if (accountId) delete this.plugin.settings.vaultBindings[accountId];
+    this.plugin.clearBinding();
+    this.plugin.clearFileIndex();
+    await this.plugin.saveSettings();
+    this.plugin.refreshRibbon();
+    this.done();
+    new Notice(t("unbindDone"));
+    await this.load();
+  }
+
   private async remove(vault: VaultStat): Promise<void> {
     if (this.deleting.has(vault.id)) return;
     const wasCurrent = this.plugin.settings.boundVaultId === vault.id;
+    if (wasCurrent) this.plugin.cancelSync();
     this.deleting.add(vault.id);
     this.render(this.vaults);
     try {
@@ -1163,9 +1192,15 @@ class VaultManageModal extends Modal {
 
 class NewVaultModal extends Modal {
   private busy = false;
+  private settled = false;
   private nameInput: HTMLInputElement | null = null;
 
-  constructor(app: App, private readonly plugin: InkwellPlugin, private readonly done: () => void) {
+  constructor(
+    app: App,
+    private readonly plugin: InkwellPlugin,
+    private readonly done: () => void,
+    private readonly onBack: () => void,
+  ) {
     super(app);
   }
 
@@ -1184,8 +1219,12 @@ class NewVaultModal extends Modal {
     const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
     const create = actions.createEl("button", { text: t("newVaultCreate"), cls: "mod-cta" });
     create.onclick = () => { void this.create(); };
-    const cancel = actions.createEl("button", { text: t("cancel") });
-    cancel.onclick = () => this.close();
+    const back = actions.createEl("button", { text: t("back") });
+    back.onclick = () => this.close();
+  }
+
+  onClose(): void {
+    if (!this.settled) this.onBack();
   }
 
   private async create(): Promise<void> {
@@ -1205,6 +1244,7 @@ class NewVaultModal extends Modal {
       new Notice(t("rebindDone", { name: remote.name }));
       this.plugin.refreshRibbon();
       this.plugin.onAccountFilled?.(this.plugin.settings.accountId);
+      this.settled = true;
       this.close();
       this.done();
       void this.plugin.syncNow(true);
@@ -1212,6 +1252,35 @@ class NewVaultModal extends Modal {
       this.busy = false;
       new Notice(error instanceof DuplicateVaultError ? t("duplicateVault") : error instanceof Error ? error.message : t("needBind"));
     }
+  }
+}
+
+class UnbindConfirm extends Modal {
+  private settled = false;
+
+  constructor(app: App, private readonly vaultName: string, private readonly choose: (ok: boolean) => void) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText(t("unbindTitle"));
+    this.contentEl.createEl("p", { text: t("unbindBody", { name: this.vaultName }) });
+    const row = this.contentEl.createDiv({ cls: "inkwell-actions" });
+    const ok = row.createEl("button", { text: t("unbind"), cls: "mod-warning" });
+    ok.onclick = () => this.finish(true);
+    const cancel = row.createEl("button", { text: t("cancel") });
+    cancel.onclick = () => this.finish(false);
+  }
+
+  onClose(): void {
+    this.finish(false);
+  }
+
+  private finish(ok: boolean): void {
+    if (this.settled) return;
+    this.settled = true;
+    this.choose(ok);
+    this.close();
   }
 }
 

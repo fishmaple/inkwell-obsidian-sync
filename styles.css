@@ -338,8 +338,21 @@
   position: relative;
 }
 
-.inkwell-live-modal .modal-close-button {
+.inkwell-live-modal .modal-close-button,
+.inkwell-live-modal .modal-header-button,
+.inkwell-live-modal-container .modal-close-button,
+.inkwell-live-modal-container .modal-header-button {
   display: none;
+}
+
+.inkwell-vault-toolbar {
+  justify-content: center;
+  margin: 4px 0 20px;
+}
+
+.inkwell-vault-list-title {
+  margin: 0 0 8px;
+  text-align: center;
 }
 
 .inkwell-modal-close {

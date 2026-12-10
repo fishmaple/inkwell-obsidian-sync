@@ -14,6 +14,7 @@ import {
   type CheckpointFlushCounts,
 } from "./checkpoint-retry";
 import { SyncClient, SyncConflictError, fetchBootstrap, fetchHealth, openExternal, resolveSyncHost, sha256Hex, type BatchUploadRequest } from "./client";
+import { throwIfCancelled, type SyncRun } from "./cancel";
 import { askConflict, type ConflictChoice, type ConflictView } from "./conflict";
 import { excludedPath } from "./exclude";
 import { clampMaxFileBytes } from "./limits";
@@ -226,17 +227,18 @@ interface CheckpointRun {
 
 let activeCheckpointRun: CheckpointRun | null = null;
 
-export async function pushVault(plugin: InkwellPlugin, trigger: "auto" | "manual", pass: SyncPass = "both"): Promise<string> {
+export async function pushVault(plugin: InkwellPlugin, trigger: "auto" | "manual", pass: SyncPass = "both", run?: SyncRun): Promise<string> {
   const ready = await openBoundClient(plugin, trigger);
   activeCheckpointRun = { plugin, counts: emptyCheckpointCounts(), tried: new Set() };
   try {
-  return await runVaultSync(plugin, ready, pass);
+  return await runVaultSync(plugin, ready, pass, run);
   } finally {
     activeCheckpointRun = null;
   }
 }
 
-async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: SyncPass): Promise<string> {
+async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: SyncPass, run?: SyncRun): Promise<string> {
+  throwIfCancelled(run);
   await ready.client.putPolicy({
     trashDays: plugin.settings.trashDays,
     trashMaxFiles: plugin.settings.trashMaxFiles,
@@ -250,7 +252,9 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     if (boot.requireEncryption) throw new Error(t("serverEncrypt"));
   }
   const files = await collectLocalFiles(plugin);
+  throwIfCancelled(run);
   const loaded = await loadRemote(plugin, ready);
+  throwIfCancelled(run);
   const remote = loaded.remote;
   const seen = new Set<string>();
   const index = { ...plugin.settings.index };
@@ -271,6 +275,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const progressCounts = () => downloaded + unchanged + removed + uploadProgress;
 
   for (const file of files) {
+    throwIfCancelled(run);
     const fileId = indexedFileId(index, file.path) ?? (ready.keys
       ? await fileIdForPath(ready.keys.idKey, file.path, ready.vaultName)
       : await plainFileId(ready.vaultName, file.path));
@@ -384,6 +389,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   }
 
   for (const [fileId, cached] of Object.entries(index)) {
+    throwIfCancelled(run);
     if (seen.has(fileId) || !shouldSync(plugin, cached.path)) continue;
     if (await localFileExists(plugin, cached.path)) continue;
     const remoteFile = remote.get(fileId) ?? null;
@@ -437,12 +443,14 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   }
 
   if (remoteDeletes.length > 0) {
+    throwIfCancelled(run);
     await ready.client.deleteObjects(ready.vaultName, remoteDeletes, files.length);
     for (const fileId of remoteDeletes) delete index[fileId];
     removed += remoteDeletes.length;
   }
 
   for (const remoteFile of remote.values()) {
+    throwIfCancelled(run);
     if (seen.has(remoteFile.fileId)) continue;
     if (remoteFile.size > fileLimit(plugin)) {
       skippedLarge.push(remoteFile.fileId);
@@ -461,7 +469,9 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const tasks: Array<() => Promise<void>> = [];
   for (const item of downloads) {
     tasks.push(async () => {
+      throwIfCancelled(run);
       const saved = await pullRemote(plugin, ready, item.file, index, enqueue);
+      throwIfCancelled(run);
       if (saved) downloaded++;
       else if (item.countMiss) unchanged++;
       plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
@@ -471,6 +481,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     const input = conflictJobs[i];
     if (!input) continue;
     tasks.push(async () => {
+      throwIfCancelled(run);
       fetchedConflicts[i] = await pendingConflict(ready, input);
     });
   }
@@ -482,6 +493,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const uploadWork = async () => {
     let uploadError: Error | null = null;
     for (const batch of chunk(uploadEntries, ready.batchSize)) {
+      throwIfCancelled(run);
       console.log(`[inkwell][perf] upload batch start files=${batch.length} queued=${uploads.length} total=${total}`);
       const prepared = await runPoolMap(batch, parallel, async (entry) => ({
         entry,
@@ -490,8 +502,10 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
           plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
         }),
       }));
+      throwIfCancelled(run);
       const putBatchStarted = Date.now();
-      const outcomes = await ready.client.putObjects(prepared.map((item) => item.prepared.request), parallel);
+      const outcomes = await ready.client.putObjects(prepared.map((item) => item.prepared.request), parallel, run?.signal);
+      throwIfCancelled(run);
       console.log(`[inkwell][perf] upload batch PUTs complete files=${batch.length} ms=${Date.now() - putBatchStarted}`);
       const byFile = new Map(prepared.map((item) => [item.prepared.request.fileId, item]));
       for (const outcome of outcomes) {
@@ -548,6 +562,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   let resolved = 0;
   let unresolved = 0;
   for (let i = 0; i < conflicts.length; i++) {
+    throwIfCancelled(run);
     const item = conflicts[i];
     if (!item) continue;
     plugin.showProgress(t("conflictTitle", { index: i + 1, total: conflicts.length }));
@@ -568,7 +583,9 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   if (unresolved > 0) deferCursor = true;
   if (pass === "push" && pendingPull > 0) deferCursor = true;
 
+  throwIfCancelled(run);
   await flushDueCheckpoints(plugin, ready, index);
+  throwIfCancelled(run);
 
   plugin.settings.index = index;
   if (!deferCursor && loaded.cursor !== null) plugin.settings.changeCursor = loaded.cursor;

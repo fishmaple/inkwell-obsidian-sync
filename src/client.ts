@@ -1,4 +1,5 @@
 import { requestUrl, type RequestUrlResponse } from "obsidian";
+import { SyncCancelledError } from "./cancel";
 import type { FlushWindow, RetentionView, SyncTrigger, VersionDownload, VersionKind, VersionListResponse } from "../shared/src/history";
 import {
   normalizeHost,
@@ -195,8 +196,9 @@ export class SyncClient {
     };
   }
 
-  async putObjects(requests: BatchUploadRequest[], concurrency = 10): Promise<BatchUploadOutcome[]> {
+  async putObjects(requests: BatchUploadRequest[], concurrency = 10, signal?: AbortSignal): Promise<BatchUploadOutcome[]> {
     if (requests.length === 0) return [];
+    if (signal?.aborted) throw new SyncCancelledError();
     const first = requests[0];
     const vault = String(first.commit.vaultId ?? first.commit.vault ?? "");
     const urlStarted = Date.now();
@@ -230,6 +232,7 @@ export class SyncClient {
     }
     const pending = requests.filter((item) => !outcomes.has(item.fileId));
     await runPoolMap(pending, concurrency, async (item) => {
+      if (signal?.aborted) throw new SyncCancelledError();
       const upload = uploads.get(item.fileId);
       if (!upload) return;
       const putStarted = Date.now();
@@ -238,7 +241,7 @@ export class SyncClient {
         console.warn(`[inkwell][perf] upload still running path=${label} bytes=${item.bytes} elapsed=${Math.round((Date.now() - putStarted) / 1000)}s`);
       }, 15_000);
       try {
-        const sent = await transfer("PUT", upload.url, item.content, upload.headers);
+        const sent = await abortable(transfer("PUT", upload.url, item.content, upload.headers), signal);
         const putMs = Date.now() - putStarted;
         if (putMs >= 5_000) {
           console.log(`[inkwell][perf] slow PUT path=${label} bytes=${item.bytes} ms=${putMs}`);
@@ -249,16 +252,18 @@ export class SyncClient {
         }
         item.onUploaded?.();
       } catch (error) {
+        if (error instanceof SyncCancelledError) throw error;
         console.warn(`[inkwell] upload failed path=${label} bytes=${item.bytes}`, error);
         outcomes.set(item.fileId, { fileId: item.fileId, error: error instanceof Error ? error : new Error(String(error)) });
       } finally {
         window.clearInterval(heartbeat);
       }
     });
+    if (signal?.aborted) throw new SyncCancelledError();
     const committed = requests.filter((item) => !outcomes.has(item.fileId));
     if (committed.length === 0) return finalOutcomes(requests, outcomes);
     const commitStarted = Date.now();
-    const response = await send("POST", `${this.host}/api/v1/objects/commit-batch`, {
+    const response = await abortable(send("POST", `${this.host}/api/v1/objects/commit-batch`, {
       authorization: `Bearer ${this.token}`,
       "content-type": "application/json; charset=utf-8",
     }, JSON.stringify({
@@ -266,7 +271,7 @@ export class SyncClient {
         fileId: item.fileId,
         body: { ...item.commit, blobBytes: item.bytes },
       })),
-    }), this.onRetry);
+    }), this.onRetry), signal);
     if (Date.now() - commitStarted >= 2_000) {
       console.log(`[inkwell][perf] batch commit files=${committed.length} ms=${Date.now() - commitStarted}`);
     }
@@ -627,6 +632,36 @@ function finalOutcomes(
   return requests.map((item) => outcomes.get(item.fileId) ?? {
     fileId: item.fileId,
     error: new Error("The upload did not finish"),
+  });
+}
+
+/**
+ * Stop waiting for a request when the sync is cancelled. The underlying
+ * requestUrl call cannot be aborted, so it keeps running in the background;
+ * its result is ignored and the sync never commits that batch.
+ */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(new SyncCancelledError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => undefined);
+      reject(new SyncCancelledError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
   });
 }
 
