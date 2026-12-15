@@ -258,7 +258,9 @@ const zh = {
   lastSyncAt: "时间：{time}",
   restoreProgress: "恢复中 {done}/{total}",
   restoreTitle: "按库恢复",
-  vaultMeta: "{files} 篇 · {bytes} · {time}",
+  vaultMeta: "{files} 个文件 · {bytes} · {time}",
+  localCounts: "本地文件夹 {folders}（含空目录） · 同步索引 {files} 个文件 · 核心文件 {core} · 配置文件 {config} · 其他文件 {other}",
+  fileCounts: "非空文件夹 {folders} · 核心文件 {core} · 配置文件 {config} · 其他文件 {other}",
   restoreFolder: "恢复",
   syncingNow: "同步中",
   syncFailed: "同步失败",
@@ -680,7 +682,9 @@ const en: { [K in keyof typeof zh]: string } = {
   lastSyncAt: "At {time}",
   restoreProgress: "Restoring {done}/{total}",
   restoreTitle: "Restore by vault",
-  vaultMeta: "{files} notes · {bytes} · {time}",
+  vaultMeta: "{files} files · {bytes} · {time}",
+  localCounts: "Local folders {folders} (including empty) · Indexed files {files} · Core files {core} · Config files {config} · Other files {other}",
+  fileCounts: "Nonempty folders {folders} · Core files {core} · Config files {config} · Other files {other}",
   restoreFolder: "restored",
   syncingNow: "Syncing",
   syncFailed: "Sync failed",
@@ -845,6 +849,10 @@ const en: { [K in keyof typeof zh]: string } = {
 };
 
 export type MessageKey = keyof typeof zh;
+
+export function formatCounts(counts?: import("../shared/src/counts").FileCounts): string {
+  return counts ? " · " + t("fileCounts", { ...counts }) : "";
+}
 
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {
   const lang = getLanguage().toLowerCase();

@@ -1,9 +1,10 @@
+import { countFiles } from "../shared/src/counts";
 import { Modal, Notice, PluginSettingTab, Setting, setIcon, type App } from "obsidian";
 import { randomSecret } from "../shared/src/codec";
 import type { VaultStat } from "../shared/src/protocol";
 import { DuplicateVaultError, SyncClient, fetchHealth, openExternal, resolveSyncHost } from "./client";
 import { BUSINESS_SERVER_HOST, OFFICIAL_WEBSITE, OPEN_SOURCE_REPO, hostForServerKind, type ServerKind } from "./server-mode";
-import { t } from "./i18n";
+import { t, formatCounts } from "./i18n";
 import { canSealSecrets } from "./local-secret";
 import { isDesktopApp } from "./obsidian-dir";
 import { readSharedConfig, sharedConfigProblem } from "./shared-config";
@@ -296,10 +297,20 @@ export class InkwellSettingTab extends PluginSettingTab {
     }
     actions.addButton((button) => button.setButtonText(t("restore")).onClick(() => { this.plugin.confirmRestore(); }));
 
+    const totals = containerEl.createDiv({ cls: "inkwell-status-line" });
+    const renderCounts = () => {
+      const entries = Object.values(this.plugin.settings.index);
+      const counts = countFiles(entries.map(entry => entry.path), this.app.vault.configDir);
+      const folders = this.app.vault.getAllFolders(false)
+        .filter(folder => !folder.path.split("/").some(part => part.startsWith("."))).length;
+      totals.setText(t("localCounts", { ...counts, folders, files: entries.length }));
+    };
+    renderCounts();
     this.statusEl = containerEl.createDiv({ cls: "inkwell-status-line" });
     this.statusEl.setText(this.plugin.settings.lastSyncSummary || t("notSynced"));
     this.plugin.onStatus = (text) => {
       this.statusEl?.setText(text);
+      if (text === this.plugin.settings.lastSyncSummary) renderCounts();
       this.renderProgress();
     };
     this.plugin.onAccountFilled = () => {
@@ -1048,7 +1059,7 @@ class VaultManageModal extends Modal {
       const token = this.plugin.settings.apiToken.trim();
       if (!token) throw new Error(t("needLogin"));
       const host = resolveSyncHost(this.plugin.settings.host);
-      const listed = await new SyncClient(host, token).vaults();
+      const listed = await new SyncClient(host, token).vaults(true);
       this.render(listed.vaults.filter((vault) => vault.id && vault.name));
     } catch (error) {
       this.contentEl.empty();
@@ -1087,7 +1098,7 @@ class VaultManageModal extends Modal {
         const row = list.createDiv({ cls: "inkwell-vault" });
         row.createEl("div", { text: current ? `${vault.name} · ${t("currentRemote")}` : vault.name });
         row.createEl("div", {
-          text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) })} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
+          text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) }) + formatCounts(vault.counts)} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
           cls: "inkwell-status-line",
         });
         const actions = row.createDiv({ cls: "inkwell-actions" });

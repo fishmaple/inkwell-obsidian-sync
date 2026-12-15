@@ -20,7 +20,8 @@ import { excludedPath } from "./exclude";
 import { clampMaxFileBytes } from "./limits";
 import { suffixSelected } from "./file-kinds";
 import { obsidianConfigCategory, obsidianConfigEnabled, isConfigDirPath, isInlineObsidianConfigPath, isObsidianConfigPath, type ObsidianConfigSettings } from "./obsidian-config";
-import { t } from "./i18n";
+import { countFiles } from "../shared/src/counts";
+import { t, formatCounts } from "./i18n";
 import { isDesktopApp, obsidianConfigDir, warnMissingObsidianConfig } from "./obsidian-dir";
 import type InkwellPlugin from "./main";
 import type { FileIndexEntry } from "./main";
@@ -1529,6 +1530,7 @@ export async function restoreVault(
   plugin.settings.lastSyncSummary = mode === "create"
     ? t("openedVault", { vault: vaultName, path: destination, count: restored })
     : t("overwritten", { vault: vaultName, count: restored });
+  plugin.settings.lastSyncSummary += formatCounts(countFiles(written.map((entry) => entry.path), plugin.app.vault.configDir));
   await plugin.saveSettings();
   return plugin.settings.lastSyncSummary;
 }
@@ -1623,7 +1625,7 @@ export class RestoreModal extends Modal {
       const token = this.plugin.settings.apiToken.trim();
       if (!token) throw new Error(t("needLogin"));
       const host = resolveSyncHost(this.plugin.settings.host);
-      const listed = await new SyncClient(host, token).vaults();
+      const listed = await new SyncClient(host, token).vaults(true);
       this.render(listed.vaults.filter((vault) => vault.id && vault.name));
     } catch (error) {
       this.contentEl.empty();
@@ -1647,7 +1649,7 @@ export class RestoreModal extends Modal {
       const row = list.createDiv({ cls: "inkwell-vault" });
       row.createEl("div", { text: vault.name });
       row.createEl("div", {
-        text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) })} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
+        text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) }) + formatCounts(vault.counts)} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
         cls: "inkwell-status-line",
       });
       row.onclick = () => {

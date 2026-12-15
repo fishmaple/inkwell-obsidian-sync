@@ -107,8 +107,8 @@ export class SyncClient {
     private readonly onRetry?: (seconds: number) => void,
   ) {}
 
-  vaults(): Promise<{ vaults: VaultStat[] }> {
-    return this.authed("GET", "/api/v1/vaults");
+  vaults(counts = false): Promise<{ vaults: VaultStat[] }> {
+    return this.authed("GET", counts ? "/api/v1/vaults?counts=1" : "/api/v1/vaults");
   }
 
   profile(): Promise<{ accountId: string; displayName: string }> {

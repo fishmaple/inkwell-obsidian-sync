@@ -1,7 +1,7 @@
 import { Modal, Notice, type App } from "obsidian";
 import type { VaultStat } from "../shared/src/protocol";
 import { DuplicateVaultError, SyncClient, resolveSyncHost } from "./client";
-import { t } from "./i18n";
+import { t, formatCounts } from "./i18n";
 import type InkwellPlugin from "./main";
 
 export function promptBind(plugin: InkwellPlugin): void {
@@ -28,7 +28,7 @@ class BindPrompt extends Modal {
       const token = this.plugin.settings.apiToken.trim();
       if (!token) throw new Error(t("needLogin"));
       const host = resolveSyncHost(this.plugin.settings.host);
-      const { vaults } = await new SyncClient(host, token).vaults();
+      const { vaults } = await new SyncClient(host, token).vaults(true);
       this.render(vaults.filter((vault) => vault.name));
     } catch (error) {
       this.contentEl.empty();
@@ -57,7 +57,7 @@ class BindPrompt extends Modal {
       const text = label.createDiv();
       text.createDiv({ text: vault.name });
       text.createDiv({
-        text: t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) }),
+        text: t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) }) + formatCounts(vault.counts),
         cls: "inkwell-status-line",
       });
       row.onclick = () => {

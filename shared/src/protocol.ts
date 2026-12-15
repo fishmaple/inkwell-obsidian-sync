@@ -148,6 +148,7 @@ export interface VaultStat {
   id: string;
   name: string;
   files: number;
+  counts?: import("./counts").FileCounts;
   bytes: number;
   lastSyncAt: number;
   encrypted: boolean;
