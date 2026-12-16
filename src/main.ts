@@ -1,5 +1,7 @@
+import { loadSyncLog, prependSyncRecord, type SyncRecord } from "./sync-log";
 import { Notice, Plugin, TFile, type ObsidianProtocolData } from "obsidian";
 import { clampAutoVersionLimit } from "../shared/src/history";
+import { SyncCancelledError, type SyncRun } from "./cancel";
 import { normalizeCheckpointRetries, type CheckpointRetry } from "./checkpoint-retry";
 import { MIN_SECRET_LENGTH } from "../shared/src/protocol";
 import { SyncClient, SessionExpiredError, exchangeLogin, resolveSyncHost } from "./client";
@@ -7,7 +9,7 @@ import { clampMaxFileBytes, clampNonNegative, clampTrashDays } from "./limits";
 import { offerGitignore } from "./gitignore-prompt";
 import { t } from "./i18n";
 import { openLocal, sealLocal } from "./local-secret";
-import { applySharedConfig, readSharedConfig, shouldAdoptSharedLogin, vaultHasLogin, writeSharedConfig } from "./shared-config";
+import { readSharedConfig, SHARED_CONFIG_VERSION, vaultHasLogin, writeSharedConfig, type SharedSyncConfig } from "./shared-config";
 import { resolveStoredServerChoice, type ServerKind } from "./server-mode";
 import { promptBind } from "./bind-prompt";
 import { hasActiveBinding } from "./binding";
@@ -92,6 +94,7 @@ export interface SyncSettings {
   obsidianConfig: ObsidianConfigSettings;
   lastSyncAt: number | null;
   lastSyncSummary: string;
+  syncLog: SyncRecord[];
   gitignorePrompted: boolean;
   /** Change-log cursor for the bound vault. Null until a full snapshot has been applied. */
   changeCursor: number | null;
@@ -136,6 +139,7 @@ const DEFAULT_SETTINGS: SyncSettings = {
   obsidianConfig: { ...DEFAULT_OBSIDIAN_CONFIG },
   lastSyncAt: null,
   lastSyncSummary: "",
+  syncLog: [],
   gitignorePrompted: false,
   changeCursor: null,
   index: {},
@@ -144,9 +148,18 @@ const DEFAULT_SETTINGS: SyncSettings = {
 export default class InkwellPlugin extends Plugin {
   settings: SyncSettings = structuredClone(DEFAULT_SETTINGS);
   onStatus?: (text: string) => void;
+  onProgress?: () => void;
   private progressNotice: Notice | null = null;
   private progressAt = 0;
+  private progressText: string | null = null;
+  private progressDone = 0;
+  private progressTotal = 0;
+  private progressStartedAt = 0;
+  private lastSyncErrorText: string | null = null;
   private syncing = false;
+  private syncEpoch = 0;
+  private syncAbort: AbortController | null = null;
+  private cancelRequested = false;
   private pending = false;
   private pendingPull = false;
   private loginToken = 0;
@@ -280,11 +293,6 @@ export default class InkwellPlugin extends Plugin {
 
   async loadSettings(): Promise<void> {
     const stored = await this.loadData() as Record<string, unknown> | null;
-    const storedHadLoginField = stored != null && (
-      Object.prototype.hasOwnProperty.call(stored, "accountId")
-      || Object.prototype.hasOwnProperty.call(stored, "apiToken")
-      || Object.prototype.hasOwnProperty.call(stored, "apiTokenBox")
-    );
     const legacyPlain = Boolean(stored && (typeof stored.secretKey === "string" || typeof stored.apiToken === "string"));
     const secretKey = openLocal(stored?.secretKeyBox) || (typeof stored?.secretKey === "string" ? stored.secretKey : "");
     const apiToken = openLocal(stored?.apiTokenBox) || (typeof stored?.apiToken === "string" ? stored.apiToken : "");
@@ -301,6 +309,7 @@ export default class InkwellPlugin extends Plugin {
     delete rest.intervalMinutes;
     delete rest.lastSyncKind;
     this.settings = { ...structuredClone(DEFAULT_SETTINGS), ...rest, secretKey, apiToken };
+    this.settings.syncLog = loadSyncLog(rest.syncLog);
     if (!hadAutoSync) this.settings.autoSync = true;
     if (!hadAutoSyncSeconds) {
       const seconds = legacyDebounce > 0 ? legacyDebounce : legacyInterval * 60;
@@ -349,16 +358,21 @@ export default class InkwellPlugin extends Plugin {
       : null;
     this.settings.boundVaultId = typeof rest.boundVaultId === "string" ? rest.boundVaultId : "";
     this.settings.vaultBindings = normalizeBindings(rest.vaultBindings);
-    this.settings.sharedConfig = rest.sharedConfig !== false;
+    // One desktop shares one Inkwell account across every vault. The shared
+    // file is authoritative, so a stale vault cannot keep a second account.
+    this.settings.sharedConfig = true;
     const shared = readSharedConfig();
-    applySharedConfig(this.settings, shared.config, {
-      applyHost: this.settings.sharedConfig,
-      applyLogin: this.settings.sharedConfig && shouldAdoptSharedLogin({
-        hasLogin: vaultHasLogin(this.settings),
-        skipSharedLogin: this.settings.skipSharedLogin,
-        storedHadLoginField,
-      }),
-    });
+    let deviceChanged = false;
+    if (shared.exists && shared.version >= SHARED_CONFIG_VERSION) {
+      deviceChanged = this.adoptDeviceLogin(shared.config, true);
+    } else if (vaultHasLogin(this.settings)) {
+      // One-time migration: the first vault opened after upgrading keeps its
+      // current account and makes it the account for this whole device.
+      writeSharedConfig(this.settings, "replace");
+    } else if (shared.exists) {
+      deviceChanged = this.adoptDeviceLogin(shared.config, true);
+      writeSharedConfig(this.settings, "replace");
+    }
     const beforeHost = this.settings.host;
     const serverChoice = resolveStoredServerChoice({
       host: this.settings.host,
@@ -374,11 +388,13 @@ export default class InkwellPlugin extends Plugin {
       this.settings.boundAccountId = this.settings.accountId;
     }
     if (!hasActiveBinding(this.settings)) this.settings.encryptNotes = false;
-    if (legacyPlain || shared.hadPlaintext || migratedHost) await this.saveSettings();
+    if (legacyPlain || shared.hadPlaintext || migratedHost || deviceChanged) await this.saveSettings();
   }
 
   async saveSettings(): Promise<void> {
-    if (this.settings.sharedConfig) writeSharedConfig(this.settings, "replace");
+    if (this.settings.sharedConfig && this.canWriteShared()) {
+      writeSharedConfig(this.settings, "replace");
+    }
     const { secretKey, apiToken, ...rest } = this.settings;
     await this.saveData({
       ...rest,
@@ -455,6 +471,70 @@ export default class InkwellPlugin extends Plugin {
       this.clearBinding();
     }
     this.refreshRibbon();
+    if (this.settings.sharedConfig) this.publishDeviceLogin();
+  }
+
+  /** True when this vault's login can safely overwrite the shared device login. */
+  private canWriteShared(): boolean {
+    const shared = readSharedConfig();
+    if (!shared.exists) return true;
+    // A vault that is logged out must not erase the device login just because
+    // it saved an unrelated setting. Explicit logout writes the empty state.
+    if (!vaultHasLogin(this.settings)) return false;
+    if (!vaultHasLogin(shared.config)) return false;
+    return (shared.config?.accountId ?? "") === this.settings.accountId
+      && (shared.config?.apiToken ?? "") === this.settings.apiToken;
+  }
+
+  /**
+   * Copy the device login into this vault. The shared file wins over any
+   * account this vault saved previously, and an empty shared login logs every
+   * vault on this device out.
+   */
+  private adoptDeviceLogin(shared: Partial<SharedSyncConfig> | null, exists: boolean): boolean {
+    if (!this.settings.sharedConfig || !exists) return false;
+    if (!shared || !vaultHasLogin(shared)) {
+      if (!vaultHasLogin(this.settings)) return false;
+      this.setLogin("", "");
+      return true;
+    }
+    const sameLogin = (shared.accountId ?? "") === this.settings.accountId
+      && (shared.apiToken ?? "") === this.settings.apiToken;
+    const sameExtras = (!shared.host?.trim() || shared.host === this.settings.host)
+      && (!shared.accessToken || shared.accessToken === this.settings.accessToken)
+      && (!shared.secretKey || shared.secretKey === this.settings.secretKey);
+    if (sameLogin && sameExtras) return false;
+    if (shared.host?.trim()) this.settings.host = shared.host;
+    if (shared.accessToken) this.settings.accessToken = shared.accessToken;
+    if (shared.secretKey) this.settings.secretKey = shared.secretKey;
+    const previousAccount = this.settings.accountId;
+    this.setLogin(shared.accountId ?? "", shared.apiToken ?? "", shared.displayName ?? "", shared.loginCode ?? "");
+    if (previousAccount && previousAccount !== this.settings.accountId) {
+      new Notice(t("deviceAccountSwitched", {
+        name: shared.displayName || shared.accountId || "",
+      }));
+    }
+    return true;
+  }
+
+  /** Re-read the device account, for example before a sync or when settings open. */
+  refreshDeviceLogin(): boolean {
+    if (!this.settings.sharedConfig) return false;
+    const shared = readSharedConfig();
+    if (!shared.exists) {
+      if (vaultHasLogin(this.settings)) writeSharedConfig(this.settings, "replace");
+      return false;
+    }
+    if (shared.version < SHARED_CONFIG_VERSION) {
+      if (vaultHasLogin(this.settings)) {
+        writeSharedConfig(this.settings, "replace");
+        return false;
+      }
+      const changed = this.adoptDeviceLogin(shared.config, true);
+      if (changed) writeSharedConfig(this.settings, "replace");
+      return changed;
+    }
+    return this.adoptDeviceLogin(shared.config, true);
   }
 
   rememberBinding(accountId = this.settings.accountId): void {
@@ -508,6 +588,7 @@ export default class InkwellPlugin extends Plugin {
   }
 
   async bindVault(name: string, encrypted: boolean, vaultId: string): Promise<void> {
+    this.cancelSync();
     const switched = this.settings.boundVaultId !== vaultId || this.settings.boundAccountId !== this.settings.accountId;
     if (switched || this.settings.encryptNotes !== encrypted) this.clearFileIndex();
     this.settings.boundVault = name;
@@ -594,6 +675,14 @@ export default class InkwellPlugin extends Plugin {
    */
   showProgress(text: string): void {
     const now = Date.now();
+    if (this.progressText === null) this.progressStartedAt = now;
+    this.progressText = text;
+    const match = /(\d+)\s*\/\s*(\d+)/.exec(text);
+    if (match) {
+      this.progressDone = Number(match[1]);
+      this.progressTotal = Number(match[2]);
+    }
+    this.onProgress?.();
     if (!this.progressNotice) {
       this.progressNotice = new Notice(text, 0);
       this.progressAt = now;
@@ -604,10 +693,69 @@ export default class InkwellPlugin extends Plugin {
     this.progressNotice.noticeEl.textContent = text;
   }
 
+  currentSyncProgress(): { text: string; done: number; total: number; startedAt: number } | null {
+    return this.progressText === null
+      ? null
+      : {
+        text: this.progressText,
+        done: this.progressDone,
+        total: this.progressTotal,
+        startedAt: this.progressStartedAt,
+      };
+  }
+
+  isSyncing(): boolean {
+    return this.syncing;
+  }
+
+  isCancelling(): boolean {
+    return this.syncing && this.cancelRequested;
+  }
+
+  /**
+   * Stop the current sync before it touches any more files or writes its index.
+   * Rebinding, unbinding, and deleting a vault all call this so an in-flight run
+   * cannot keep uploading to, or saving state for, the previous vault.
+   */
+  cancelSync(): void {
+    if (!this.syncing) return;
+    this.syncEpoch += 1;
+    this.syncAbort?.abort();
+    this.cancelRequested = true;
+    this.pending = false;
+    this.pendingPull = false;
+    this.hideProgress();
+    this.setStatus(t("cancellingSync"), "settings");
+  }
+
+  private beginSyncRun(): SyncRun {
+    this.syncEpoch += 1;
+    this.syncAbort = new AbortController();
+    this.cancelRequested = false;
+    return { id: this.syncEpoch, signal: this.syncAbort.signal };
+  }
+
+  private endSyncRun(run: SyncRun): void {
+    if (this.syncAbort?.signal === run.signal) this.syncAbort = null;
+  }
+
+  private isRunCancelled(run: SyncRun): boolean {
+    return run.signal.aborted || run.id !== this.syncEpoch;
+  }
+
+  lastSyncError(): string | null {
+    return this.lastSyncErrorText;
+  }
+
   hideProgress(): void {
     this.progressNotice?.hide();
     this.progressNotice = null;
     this.progressAt = 0;
+    this.progressText = null;
+    this.progressDone = 0;
+    this.progressTotal = 0;
+    this.progressStartedAt = 0;
+    this.onProgress?.();
   }
 
   setStatus(text: string, target: "all" | "settings" = "all"): void {
@@ -617,11 +765,17 @@ export default class InkwellPlugin extends Plugin {
       this.statusBar?.removeClass("is-pending-pull");
     }
     this.onStatus?.(text);
+    this.onProgress?.();
   }
 
-  /** Write this vault's login over the shared file. Does nothing when logged out. */
-  publishSharedLogin(): boolean {
+  /** Write this vault's login over the shared file. The device account is authoritative. */
+  publishDeviceLogin(): boolean {
     return writeSharedConfig(this.settings, "replace");
+  }
+
+  /** Backwards-compatible alias for the old explicit "copy login" action. */
+  publishSharedLogin(): boolean {
+    return this.publishDeviceLogin();
   }
 
   /** Opt in to the shared login after this vault has logged out. */
@@ -771,6 +925,7 @@ export default class InkwellPlugin extends Plugin {
       }
       return false;
     }
+    this.refreshDeviceLogin();
     if (!this.settings.apiToken.trim()) {
       if (manual) new Notice(t("needLogin"));
       this.refreshLiveStatus();
@@ -786,14 +941,33 @@ export default class InkwellPlugin extends Plugin {
       this.refreshLiveStatus();
       return false;
     }
-    this.settings.lastSyncAt = Date.now();
+    const startedAt = Date.now();
+    const vault = this.settings.boundVault;
+    this.settings.lastSyncAt = startedAt;
+    this.lastSyncErrorText = null;
     this.onSyncMeta?.();
     this.syncing = true;
+    const run = this.beginSyncRun();
     this.setStatus(intent === "pull" ? t("pullingNow") : t("syncingNow"));
     const pass = intent === "pull" ? passForPull(this.settings.syncMode) : passForSync(this.settings.syncMode);
     const pendingBefore = this.settings.pendingPullCount;
+    const record = (result: SyncRecord["result"], summary = "") => {
+      this.settings.syncLog = prependSyncRecord(this.settings.syncLog, {
+        startedAt, durationMs: Math.max(0, Date.now() - startedAt), vault, manual, pass, result, summary,
+      });
+    };
     try {
-      const summary = await pushVault(this, manual ? "manual" : "auto", pass);
+      const summary = await pushVault(this, manual ? "manual" : "auto", pass, run);
+      // Persist the completed run with its index in the same settings write.
+      const previous = this.settings.syncLog;
+      record("success", summary);
+      try {
+        await this.saveSettings();
+      } catch (error) {
+        this.settings.syncLog = previous;
+        throw error;
+      }
+      this.lastSyncErrorText = null;
       this.setStatus(summary, "settings");
       if (manual) new Notice(summary);
       if (shouldNoticePendingPull({
@@ -806,11 +980,21 @@ export default class InkwellPlugin extends Plugin {
       }
       return true;
     } catch (error) {
+      const cancelled = error instanceof SyncCancelledError || this.isRunCancelled(run);
+      // Do not persist raw request errors (they can include signed URLs).
+      record(cancelled ? "cancelled" : "failed");
+      await this.saveSettings().catch(() => console.warn("Could not save sync history"));
+      if (cancelled) {
+        this.lastSyncErrorText = null;
+        this.setStatus(t("syncCanceled"), "settings");
+        return false;
+      }
       if (error instanceof SessionExpiredError) {
         this.setLogin("", "", "");
         await this.saveSettings();
       }
       const message = error instanceof Error ? error.message : t("syncFailed");
+      this.lastSyncErrorText = message;
       if (/remote vault does not exist|vault does not exist/i.test(message)) {
         const accountId = this.settings.accountId;
         if (accountId) delete this.settings.vaultBindings[accountId];
@@ -818,6 +1002,7 @@ export default class InkwellPlugin extends Plugin {
         this.clearFileIndex();
         await this.saveSettings();
         this.refreshRibbon();
+        this.lastSyncErrorText = t("remoteVaultMissing");
         this.setStatus(t("notSynced"), "settings");
         new Notice(t("remoteVaultMissing"), 10000);
         if (manual) promptBind(this);
@@ -827,8 +1012,11 @@ export default class InkwellPlugin extends Plugin {
       new Notice(message, 8000);
       return false;
     } finally {
+      this.endSyncRun(run);
       this.hideProgress();
+      this.cancelRequested = false;
       this.syncing = false;
+      this.onProgress?.();
       this.refreshLiveStatus();
       this.followQueued();
     }

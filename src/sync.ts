@@ -14,12 +14,14 @@ import {
   type CheckpointFlushCounts,
 } from "./checkpoint-retry";
 import { SyncClient, SyncConflictError, fetchBootstrap, fetchHealth, openExternal, resolveSyncHost, sha256Hex, type BatchUploadRequest } from "./client";
+import { throwIfCancelled, type SyncRun } from "./cancel";
 import { askConflict, type ConflictChoice, type ConflictView } from "./conflict";
 import { excludedPath } from "./exclude";
 import { clampMaxFileBytes } from "./limits";
 import { suffixSelected } from "./file-kinds";
 import { obsidianConfigCategory, obsidianConfigEnabled, isConfigDirPath, isInlineObsidianConfigPath, isObsidianConfigPath, type ObsidianConfigSettings } from "./obsidian-config";
-import { t } from "./i18n";
+import { countFiles } from "../shared/src/counts";
+import { t, formatVaultMeta, formatCounts } from "./i18n";
 import { isDesktopApp, obsidianConfigDir, warnMissingObsidianConfig } from "./obsidian-dir";
 import type InkwellPlugin from "./main";
 import type { FileIndexEntry } from "./main";
@@ -226,17 +228,18 @@ interface CheckpointRun {
 
 let activeCheckpointRun: CheckpointRun | null = null;
 
-export async function pushVault(plugin: InkwellPlugin, trigger: "auto" | "manual", pass: SyncPass = "both"): Promise<string> {
+export async function pushVault(plugin: InkwellPlugin, trigger: "auto" | "manual", pass: SyncPass = "both", run?: SyncRun): Promise<string> {
   const ready = await openBoundClient(plugin, trigger);
   activeCheckpointRun = { plugin, counts: emptyCheckpointCounts(), tried: new Set() };
   try {
-  return await runVaultSync(plugin, ready, pass);
+  return await runVaultSync(plugin, ready, pass, run);
   } finally {
     activeCheckpointRun = null;
   }
 }
 
-async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: SyncPass): Promise<string> {
+async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: SyncPass, run?: SyncRun): Promise<string> {
+  throwIfCancelled(run);
   await ready.client.putPolicy({
     trashDays: plugin.settings.trashDays,
     trashMaxFiles: plugin.settings.trashMaxFiles,
@@ -250,7 +253,9 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     if (boot.requireEncryption) throw new Error(t("serverEncrypt"));
   }
   const files = await collectLocalFiles(plugin);
+  throwIfCancelled(run);
   const loaded = await loadRemote(plugin, ready);
+  throwIfCancelled(run);
   const remote = loaded.remote;
   const seen = new Set<string>();
   const index = { ...plugin.settings.index };
@@ -271,6 +276,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const progressCounts = () => downloaded + unchanged + removed + uploadProgress;
 
   for (const file of files) {
+    throwIfCancelled(run);
     const fileId = indexedFileId(index, file.path) ?? (ready.keys
       ? await fileIdForPath(ready.keys.idKey, file.path, ready.vaultName)
       : await plainFileId(ready.vaultName, file.path));
@@ -384,6 +390,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   }
 
   for (const [fileId, cached] of Object.entries(index)) {
+    throwIfCancelled(run);
     if (seen.has(fileId) || !shouldSync(plugin, cached.path)) continue;
     if (await localFileExists(plugin, cached.path)) continue;
     const remoteFile = remote.get(fileId) ?? null;
@@ -437,12 +444,14 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   }
 
   if (remoteDeletes.length > 0) {
+    throwIfCancelled(run);
     await ready.client.deleteObjects(ready.vaultName, remoteDeletes, files.length);
     for (const fileId of remoteDeletes) delete index[fileId];
     removed += remoteDeletes.length;
   }
 
   for (const remoteFile of remote.values()) {
+    throwIfCancelled(run);
     if (seen.has(remoteFile.fileId)) continue;
     if (remoteFile.size > fileLimit(plugin)) {
       skippedLarge.push(remoteFile.fileId);
@@ -461,7 +470,9 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const tasks: Array<() => Promise<void>> = [];
   for (const item of downloads) {
     tasks.push(async () => {
+      throwIfCancelled(run);
       const saved = await pullRemote(plugin, ready, item.file, index, enqueue);
+      throwIfCancelled(run);
       if (saved) downloaded++;
       else if (item.countMiss) unchanged++;
       plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
@@ -471,6 +482,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     const input = conflictJobs[i];
     if (!input) continue;
     tasks.push(async () => {
+      throwIfCancelled(run);
       fetchedConflicts[i] = await pendingConflict(ready, input);
     });
   }
@@ -482,6 +494,8 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const uploadWork = async () => {
     let uploadError: Error | null = null;
     for (const batch of chunk(uploadEntries, ready.batchSize)) {
+      throwIfCancelled(run);
+      console.log(`[inkwell][perf] upload batch start files=${batch.length} queued=${uploads.length} total=${total}`);
       const prepared = await runPoolMap(batch, parallel, async (entry) => ({
         entry,
         prepared: await prepareUpload(ready, entry.input, () => {
@@ -489,7 +503,11 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
           plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
         }),
       }));
-      const outcomes = await ready.client.putObjects(prepared.map((item) => item.prepared.request), parallel);
+      throwIfCancelled(run);
+      const putBatchStarted = Date.now();
+      const outcomes = await ready.client.putObjects(prepared.map((item) => item.prepared.request), parallel, run?.signal);
+      throwIfCancelled(run);
+      console.log(`[inkwell][perf] upload batch PUTs complete files=${batch.length} ms=${Date.now() - putBatchStarted}`);
       const byFile = new Map(prepared.map((item) => [item.prepared.request.fileId, item]));
       for (const outcome of outcomes) {
         const item = byFile.get(outcome.fileId);
@@ -526,7 +544,8 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
             );
           }
         } else {
-          uploadError ??= outcome.error;
+          console.warn(`[inkwell] upload failed path=${input.path}`, outcome.error);
+          uploadError ??= new Error(t("uploadFailedFile", { path: input.path, message: outcome.error.message }));
         }
       }
       plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
@@ -544,6 +563,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   let resolved = 0;
   let unresolved = 0;
   for (let i = 0; i < conflicts.length; i++) {
+    throwIfCancelled(run);
     const item = conflicts[i];
     if (!item) continue;
     plugin.showProgress(t("conflictTitle", { index: i + 1, total: conflicts.length }));
@@ -564,7 +584,9 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   if (unresolved > 0) deferCursor = true;
   if (pass === "push" && pendingPull > 0) deferCursor = true;
 
+  throwIfCancelled(run);
   await flushDueCheckpoints(plugin, ready, index);
+  throwIfCancelled(run);
 
   plugin.settings.index = index;
   if (!deferCursor && loaded.cursor !== null) plugin.settings.changeCursor = loaded.cursor;
@@ -583,7 +605,6 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     unchanged,
     large: `${deleted}${large}${resolvedNote}${leftNote}${flushNote}${pullNote}`,
   });
-  await plugin.saveSettings();
   if (flushCounts.failed > 0) new Notice(t("historyFlushFailed", { n: flushCounts.failed }));
   return plugin.settings.lastSyncSummary;
 }
@@ -802,6 +823,7 @@ async function prepareUpload(
       sha256: sha256Hex(content),
       content,
       commit,
+      label: input.path,
       inline: input.inline ?? isInlineObsidianConfigPath(input.path),
       onUploaded,
     },
@@ -1507,6 +1529,7 @@ export async function restoreVault(
   plugin.settings.lastSyncSummary = mode === "create"
     ? t("openedVault", { vault: vaultName, path: destination, count: restored })
     : t("overwritten", { vault: vaultName, count: restored });
+  plugin.settings.lastSyncSummary += formatCounts(countFiles(written.map((entry) => entry.path), plugin.app.vault.configDir));
   await plugin.saveSettings();
   return plugin.settings.lastSyncSummary;
 }
@@ -1601,7 +1624,7 @@ export class RestoreModal extends Modal {
       const token = this.plugin.settings.apiToken.trim();
       if (!token) throw new Error(t("needLogin"));
       const host = resolveSyncHost(this.plugin.settings.host);
-      const listed = await new SyncClient(host, token).vaults();
+      const listed = await new SyncClient(host, token).vaults(true);
       this.render(listed.vaults.filter((vault) => vault.id && vault.name));
     } catch (error) {
       this.contentEl.empty();
@@ -1625,7 +1648,7 @@ export class RestoreModal extends Modal {
       const row = list.createDiv({ cls: "inkwell-vault" });
       row.createEl("div", { text: vault.name });
       row.createEl("div", {
-        text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) })} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
+        text: formatVaultMeta(vault, formatBytes(vault.bytes), formatStamp(vault.lastSyncAt)),
         cls: "inkwell-status-line",
       });
       row.onclick = () => {
