@@ -1,7 +1,7 @@
 import { Modal, Notice, type App } from "obsidian";
 import type { VaultStat } from "../shared/src/protocol";
 import { DuplicateVaultError, SyncClient, resolveSyncHost } from "./client";
-import { t, formatCounts } from "./i18n";
+import { t, formatVaultMeta } from "./i18n";
 import type InkwellPlugin from "./main";
 
 export function promptBind(plugin: InkwellPlugin): void {
@@ -57,7 +57,7 @@ class BindPrompt extends Modal {
       const text = label.createDiv();
       text.createDiv({ text: vault.name });
       text.createDiv({
-        text: t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) }) + formatCounts(vault.counts),
+        text: formatVaultMeta(vault, formatBytes(vault.bytes), formatStamp(vault.lastSyncAt)),
         cls: "inkwell-status-line",
       });
       row.onclick = () => {

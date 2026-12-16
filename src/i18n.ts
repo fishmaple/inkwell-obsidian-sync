@@ -31,6 +31,16 @@ const zh = {
   openInBrowser: "浏览器打开",
   syncSettings: "同步设置",
   syncSettingsDesc: "扩展名、Obsidian 配置和路径屏蔽",
+  syncLog: "同步记录",
+  syncLogDesc: "仅保留本库在此设备上最近 100 次同步。",
+  syncLogOpen: "查看记录",
+  syncLogEmpty: "暂无同步记录",
+  logManual: "手动",
+  logAuto: "自动",
+  logSuccess: "成功",
+  logFailed: "失败",
+  logCancelled: "已取消",
+  countsHelp: "配置目录下的同步文件算作配置文件。其余均为核心文件，包括笔记、PDF 和图片。",
   syncBehavior: "同步行为",
   about: "关于",
   aboutDesc: "Inkwell {version}。",
@@ -258,9 +268,9 @@ const zh = {
   lastSyncAt: "时间：{time}",
   restoreProgress: "恢复中 {done}/{total}",
   restoreTitle: "按库恢复",
-  vaultMeta: "{files} 个文件 · {bytes} · {time}",
-  localCounts: "本地文件夹 {folders}（含空目录） · 同步索引 {files} 个文件 · 核心文件 {core} · 配置文件 {config} · 其他文件 {other}",
-  fileCounts: "非空文件夹 {folders} · 核心文件 {core} · 配置文件 {config} · 其他文件 {other}",
+  indexedFiles: "{files} 个文件",
+  vaultMeta: "{files} 个文件 · {bytes} · {security} · {time}",
+  fileCounts: "文件夹 {folders} · 核心文件 {core} · 配置文件 {config}",
   restoreFolder: "恢复",
   syncingNow: "同步中",
   syncFailed: "同步失败",
@@ -455,6 +465,16 @@ const en: { [K in keyof typeof zh]: string } = {
   openInBrowser: "Open in browser",
   syncSettings: "Sync settings",
   syncSettingsDesc: "Extensions, Obsidian settings, and path blocking",
+  syncLog: "Sync history",
+  syncLogDesc: "The last 100 syncs for this vault on this device.",
+  syncLogOpen: "View history",
+  syncLogEmpty: "No syncs recorded yet",
+  logManual: "Manual",
+  logAuto: "Automatic",
+  logSuccess: "Success",
+  logFailed: "Failed",
+  logCancelled: "Cancelled",
+  countsHelp: "All synced files outside the configuration folder are core files, including notes, PDFs and images.",
   syncBehavior: "Sync behavior",
   about: "About",
   aboutDesc: "Inkwell {version}.",
@@ -682,9 +702,9 @@ const en: { [K in keyof typeof zh]: string } = {
   lastSyncAt: "At {time}",
   restoreProgress: "Restoring {done}/{total}",
   restoreTitle: "Restore by vault",
-  vaultMeta: "{files} files · {bytes} · {time}",
-  localCounts: "Local folders {folders} (including empty) · Indexed files {files} · Core files {core} · Config files {config} · Other files {other}",
-  fileCounts: "Nonempty folders {folders} · Core files {core} · Config files {config} · Other files {other}",
+  indexedFiles: "{files} files",
+  vaultMeta: "{files} files · {bytes} · {security} · {time}",
+  fileCounts: "Folders {folders} · Core files {core} · Config files {config}",
   restoreFolder: "restored",
   syncingNow: "Syncing",
   syncFailed: "Sync failed",
@@ -850,8 +870,15 @@ const en: { [K in keyof typeof zh]: string } = {
 
 export type MessageKey = keyof typeof zh;
 
+export function formatVaultMeta(vault: import("../shared/src/protocol").VaultStat, bytes: string, time: string): string {
+  const security = vault.encrypted ? t("encryptedLabel") : t("plainLabel");
+  // Older servers split attachments into a separate category.
+  const counts = vault.counts && { ...vault.counts, core: vault.files - vault.counts.config };
+  return t("vaultMeta", { files: vault.files, bytes, security, time }) + formatCounts(counts);
+}
+
 export function formatCounts(counts?: import("../shared/src/counts").FileCounts): string {
-  return counts ? " · " + t("fileCounts", { ...counts }) : "";
+  return counts ? "\n" + t("fileCounts", { ...counts }) : "";
 }
 
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {

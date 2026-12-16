@@ -4,7 +4,7 @@ import { randomSecret } from "../shared/src/codec";
 import type { VaultStat } from "../shared/src/protocol";
 import { DuplicateVaultError, SyncClient, fetchHealth, openExternal, resolveSyncHost } from "./client";
 import { BUSINESS_SERVER_HOST, OFFICIAL_WEBSITE, OPEN_SOURCE_REPO, hostForServerKind, type ServerKind } from "./server-mode";
-import { t, formatCounts } from "./i18n";
+import { t, formatVaultMeta } from "./i18n";
 import { canSealSecrets } from "./local-secret";
 import { isDesktopApp } from "./obsidian-dir";
 import { readSharedConfig, sharedConfigProblem } from "./shared-config";
@@ -212,6 +212,13 @@ export class InkwellSettingTab extends PluginSettingTab {
       });
     });
 
+    new Setting(containerEl)
+      .setName(t("syncLog"))
+      .setDesc(t("syncLogDesc"))
+      .addButton(button => button.setButtonText(t("syncLogOpen")).onClick(() => {
+        new SyncLogModal(this.app, this.plugin).open();
+      }));
+
     containerEl.createEl("h3", { text: t("syncBehavior") });
 
     new Setting(containerEl)
@@ -297,21 +304,12 @@ export class InkwellSettingTab extends PluginSettingTab {
     }
     actions.addButton((button) => button.setButtonText(t("restore")).onClick(() => { this.plugin.confirmRestore(); }));
 
-    const totals = containerEl.createDiv({ cls: "inkwell-status-line" });
-    const renderCounts = () => {
-      const entries = Object.values(this.plugin.settings.index);
-      const counts = countFiles(entries.map(entry => entry.path), this.app.vault.configDir);
-      const folders = this.app.vault.getAllFolders(false)
-        .filter(folder => !folder.path.split("/").some(part => part.startsWith("."))).length;
-      totals.setText(t("localCounts", { ...counts, folders, files: entries.length }));
-    };
-    renderCounts();
     this.statusEl = containerEl.createDiv({ cls: "inkwell-status-line" });
-    this.statusEl.setText(this.plugin.settings.lastSyncSummary || t("notSynced"));
+    this.statusEl.hide();
     this.plugin.onStatus = (text) => {
-      this.statusEl?.setText(text);
-      if (text === this.plugin.settings.lastSyncSummary) renderCounts();
-      this.renderProgress();
+      if (!this.statusEl) return;
+      this.statusEl.setText(text);
+      this.statusEl.toggle(!this.plugin.isSyncing() && text !== this.plugin.settings.lastSyncSummary && text !== t("notSynced"));
     };
     this.plugin.onAccountFilled = () => {
       this.display();
@@ -349,7 +347,7 @@ export class InkwellSettingTab extends PluginSettingTab {
     const syncing = this.plugin.isSyncing();
     const progress = this.plugin.currentSyncProgress();
     const error = syncing ? null : this.plugin.lastSyncError();
-    this.progressEl.createDiv({
+    const title = this.progressEl.createDiv({
       cls: "inkwell-progress-title",
       text: syncing ? t("syncProgressTitle") : error ? t("lastSyncErrorTitle") : t("lastSyncTitle"),
     });
@@ -372,17 +370,30 @@ export class InkwellSettingTab extends PluginSettingTab {
           text: t("syncElapsed", { time: formatDuration(progress?.startedAt ? Date.now() - progress.startedAt : 0) }),
         });
       }
-    } else if (error) {
-      this.progressEl.createDiv({ cls: "inkwell-progress-text inkwell-progress-error", text: error });
     } else {
-      this.progressEl.createDiv({
-        cls: "inkwell-progress-text",
-        text: this.plugin.settings.lastSyncSummary || t("notSynced"),
-      });
-      if (this.plugin.settings.lastSyncAt) {
+      const { lastSyncAt, lastSyncSummary, index, syncLog } = this.plugin.settings;
+      const latest = syncLog[0];
+      const outcome = latest && latest.startedAt === lastSyncAt ? latest.result : undefined;
+      const [previous, restoredCounts] = lastSyncSummary.split("\n");
+      const result = outcome === "cancelled" ? t("syncCanceled") : outcome === "failed" ? t("syncFailed") : previous;
+      const summary = this.progressEl.createDiv({ cls: "inkwell-progress-text" });
+      if (error) summary.addClass("inkwell-progress-error");
+      summary.createSpan({ text: error || result || t("notSynced") });
+      if (lastSyncAt) {
+        summary.createSpan({ cls: "inkwell-sync-time", text: " · " + formatStamp(lastSyncAt) });
+      }
+      const entries = Object.values(index);
+      if (restoredCounts && !error && result === previous) {
+        this.progressEl.createDiv({ cls: "inkwell-progress-note", text: restoredCounts });
+      } else if (entries.length || outcome === "success") {
+        title.createSpan({ text: " · " + t("indexedFiles", { files: entries.length }) });
+        const counts = countFiles(entries.map(entry => entry.path), this.app.vault.configDir);
+        counts.folders = this.app.vault.getAllFolders(false)
+          .filter(folder => !folder.path.split("/").some(part => part.startsWith("."))).length;
         this.progressEl.createDiv({
           cls: "inkwell-progress-note",
-          text: t("lastSyncAt", { time: formatStamp(this.plugin.settings.lastSyncAt) }),
+          text: t("fileCounts", { ...counts }),
+          attr: { title: t("countsHelp") },
         });
       }
     }
@@ -563,6 +574,35 @@ function numberSetting(
       });
     });
   });
+}
+
+class SyncLogModal extends Modal {
+  constructor(app: App, private readonly plugin: InkwellPlugin) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText(t("syncLog"));
+    const entries = this.plugin.settings.syncLog;
+    this.contentEl.createDiv({ cls: "inkwell-status-line", text: entries.length ? t("syncLogDesc") : t("syncLogEmpty") });
+    for (const entry of entries) {
+      const row = this.contentEl.createDiv({ cls: "inkwell-log-row" });
+      const header = row.createDiv({ cls: "inkwell-log-header" });
+      const result = entry.result === "success" ? t("logSuccess") : entry.result === "failed" ? t("logFailed") : t("logCancelled");
+      header.createEl("strong", { text: result, cls: "inkwell-log-" + entry.result });
+      const mode = entry.pass === "pull" ? t("pullRemote") : entry.pass === "push" ? t("syncModePush") : t("syncModeBoth");
+      const seconds = String(new Date(entry.startedAt).getSeconds()).padStart(2, "0");
+      header.createSpan({ text: [
+        formatStamp(entry.startedAt) + ":" + seconds,
+        entry.manual ? t("logManual") : t("logAuto"), mode, formatDuration(entry.durationMs),
+      ].join(" · ") });
+      row.createDiv({ text: entry.summary || entry.vault });
+    }
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
 }
 
 class LoginModal extends Modal {
@@ -1098,7 +1138,7 @@ class VaultManageModal extends Modal {
         const row = list.createDiv({ cls: "inkwell-vault" });
         row.createEl("div", { text: current ? `${vault.name} · ${t("currentRemote")}` : vault.name });
         row.createEl("div", {
-          text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) }) + formatCounts(vault.counts)} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
+          text: formatVaultMeta(vault, formatBytes(vault.bytes), formatStamp(vault.lastSyncAt)),
           cls: "inkwell-status-line",
         });
         const actions = row.createDiv({ cls: "inkwell-actions" });

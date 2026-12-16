@@ -90,7 +90,7 @@ test("keeps small config inline but leaves third-party plugin code off the datab
 });
 
 test("count distinct content folders separately from synced files", () => {
-  assert.deepEqual(countFiles(["a/b/n.MD", "a/b/x.canvas", "db.base", "a/c/doc.pdf", ".obsidian/plugins/demo/x.md"]),
-    { core: 3, other: 1, config: 1, folders: 3 });
-  assert.deepEqual(countFiles([".custom/app.json"], ".custom"), { core: 0, other: 0, config: 1, folders: 0 });
+  assert.deepEqual(countFiles(["a/b/n.MD", "a/b/x.canvas", "db.base", "a/c/doc.pdf", "a/c/img.png", "README", ".obsidian/plugins/demo/x.md", ".obsidian/icon.png"]),
+    { core: 6, config: 2, folders: 3 });
+  assert.deepEqual(countFiles([".custom/app.json"], ".custom"), { core: 0, config: 1, folders: 0 });
 });

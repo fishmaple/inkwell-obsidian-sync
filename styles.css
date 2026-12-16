@@ -484,3 +484,34 @@
   font-size: 11px;
   line-height: 1.5;
 }
+
+.inkwell-sync-time {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: normal;
+  white-space: nowrap;
+}
+
+.inkwell-progress-text + .inkwell-progress-note {
+  margin-top: 4px;
+  font-size: var(--font-ui-small);
+}
+
+.inkwell-log-row {
+  padding: 12px 0;
+  border-top: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-small);
+  overflow-wrap: anywhere;
+}
+
+.inkwell-log-header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-bottom: 4px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.inkwell-log-success { color: var(--text-success); }
+.inkwell-log-failed { color: var(--text-error); }

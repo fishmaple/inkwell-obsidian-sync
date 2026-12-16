@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { loadSyncLog, prependSyncRecord, type SyncRecord } from "./src/sync-log";
 import { decideSyncAction } from "./shared/src/reconcile";
 import {
   conflictPolicyForPass,
@@ -147,4 +148,20 @@ test("a diverged file is a conflict held on push and asked on mode A pull", () =
   assert.equal(conflictPolicyForPass("bidirectional", "both", "snapshot"), "snapshot");
   assert.equal(conflictPolicyForPass("bidirectional", "both", "ask"), "ask");
   assert.equal(conflictPolicyForPass("push_only", "both", "overwrite"), "overwrite");
+});
+
+test("sync log starts empty and keeps only the newest 100 completed attempts", () => {
+  let log = loadSyncLog(undefined);
+  assert.deepEqual(log, []);
+  for (let i = 1; i <= 103; i++) {
+    const result: SyncRecord["result"] = i === 102 ? "cancelled" : i === 103 ? "failed" : "success";
+    log = prependSyncRecord(log, {
+      startedAt: i, durationMs: 10, vault: "global", manual: i % 2 === 0,
+      pass: i % 2 ? "pull" : "both", result, summary: "",
+    });
+  }
+  assert.equal(log.length, 100);
+  assert.equal(log[99].startedAt, 4);
+  assert.deepEqual(log.slice(0, 3).map(row => row.result), ["failed", "cancelled", "success"]);
+  assert.deepEqual(loadSyncLog(JSON.parse(JSON.stringify([null, {}, ...log, ...log]))), log);
 });

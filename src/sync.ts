@@ -21,7 +21,7 @@ import { clampMaxFileBytes } from "./limits";
 import { suffixSelected } from "./file-kinds";
 import { obsidianConfigCategory, obsidianConfigEnabled, isConfigDirPath, isInlineObsidianConfigPath, isObsidianConfigPath, type ObsidianConfigSettings } from "./obsidian-config";
 import { countFiles } from "../shared/src/counts";
-import { t, formatCounts } from "./i18n";
+import { t, formatVaultMeta, formatCounts } from "./i18n";
 import { isDesktopApp, obsidianConfigDir, warnMissingObsidianConfig } from "./obsidian-dir";
 import type InkwellPlugin from "./main";
 import type { FileIndexEntry } from "./main";
@@ -605,7 +605,6 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     unchanged,
     large: `${deleted}${large}${resolvedNote}${leftNote}${flushNote}${pullNote}`,
   });
-  await plugin.saveSettings();
   if (flushCounts.failed > 0) new Notice(t("historyFlushFailed", { n: flushCounts.failed }));
   return plugin.settings.lastSyncSummary;
 }
@@ -1649,7 +1648,7 @@ export class RestoreModal extends Modal {
       const row = list.createDiv({ cls: "inkwell-vault" });
       row.createEl("div", { text: vault.name });
       row.createEl("div", {
-        text: `${t("vaultMeta", { files: vault.files, bytes: formatBytes(vault.bytes), time: formatStamp(vault.lastSyncAt) }) + formatCounts(vault.counts)} · ${vault.encrypted ? t("encryptedLabel") : t("plainLabel")}`,
+        text: formatVaultMeta(vault, formatBytes(vault.bytes), formatStamp(vault.lastSyncAt)),
         cls: "inkwell-status-line",
       });
       row.onclick = () => {

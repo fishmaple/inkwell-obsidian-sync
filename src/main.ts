@@ -1,3 +1,4 @@
+import { loadSyncLog, prependSyncRecord, type SyncRecord } from "./sync-log";
 import { Notice, Plugin, TFile, type ObsidianProtocolData } from "obsidian";
 import { clampAutoVersionLimit } from "../shared/src/history";
 import { SyncCancelledError, type SyncRun } from "./cancel";
@@ -93,6 +94,7 @@ export interface SyncSettings {
   obsidianConfig: ObsidianConfigSettings;
   lastSyncAt: number | null;
   lastSyncSummary: string;
+  syncLog: SyncRecord[];
   gitignorePrompted: boolean;
   /** Change-log cursor for the bound vault. Null until a full snapshot has been applied. */
   changeCursor: number | null;
@@ -137,6 +139,7 @@ const DEFAULT_SETTINGS: SyncSettings = {
   obsidianConfig: { ...DEFAULT_OBSIDIAN_CONFIG },
   lastSyncAt: null,
   lastSyncSummary: "",
+  syncLog: [],
   gitignorePrompted: false,
   changeCursor: null,
   index: {},
@@ -306,6 +309,7 @@ export default class InkwellPlugin extends Plugin {
     delete rest.intervalMinutes;
     delete rest.lastSyncKind;
     this.settings = { ...structuredClone(DEFAULT_SETTINGS), ...rest, secretKey, apiToken };
+    this.settings.syncLog = loadSyncLog(rest.syncLog);
     if (!hadAutoSync) this.settings.autoSync = true;
     if (!hadAutoSyncSeconds) {
       const seconds = legacyDebounce > 0 ? legacyDebounce : legacyInterval * 60;
@@ -937,7 +941,9 @@ export default class InkwellPlugin extends Plugin {
       this.refreshLiveStatus();
       return false;
     }
-    this.settings.lastSyncAt = Date.now();
+    const startedAt = Date.now();
+    const vault = this.settings.boundVault;
+    this.settings.lastSyncAt = startedAt;
     this.lastSyncErrorText = null;
     this.onSyncMeta?.();
     this.syncing = true;
@@ -945,8 +951,22 @@ export default class InkwellPlugin extends Plugin {
     this.setStatus(intent === "pull" ? t("pullingNow") : t("syncingNow"));
     const pass = intent === "pull" ? passForPull(this.settings.syncMode) : passForSync(this.settings.syncMode);
     const pendingBefore = this.settings.pendingPullCount;
+    const record = (result: SyncRecord["result"], summary = "") => {
+      this.settings.syncLog = prependSyncRecord(this.settings.syncLog, {
+        startedAt, durationMs: Math.max(0, Date.now() - startedAt), vault, manual, pass, result, summary,
+      });
+    };
     try {
       const summary = await pushVault(this, manual ? "manual" : "auto", pass, run);
+      // Persist the completed run with its index in the same settings write.
+      const previous = this.settings.syncLog;
+      record("success", summary);
+      try {
+        await this.saveSettings();
+      } catch (error) {
+        this.settings.syncLog = previous;
+        throw error;
+      }
       this.lastSyncErrorText = null;
       this.setStatus(summary, "settings");
       if (manual) new Notice(summary);
@@ -960,7 +980,11 @@ export default class InkwellPlugin extends Plugin {
       }
       return true;
     } catch (error) {
-      if (error instanceof SyncCancelledError || this.isRunCancelled(run)) {
+      const cancelled = error instanceof SyncCancelledError || this.isRunCancelled(run);
+      // Do not persist raw request errors (they can include signed URLs).
+      record(cancelled ? "cancelled" : "failed");
+      await this.saveSettings().catch(() => console.warn("Could not save sync history"));
+      if (cancelled) {
         this.lastSyncErrorText = null;
         this.setStatus(t("syncCanceled"), "settings");
         return false;
