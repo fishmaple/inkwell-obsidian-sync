@@ -57,7 +57,7 @@ export function decideSyncAction(input: {
 }
 
 function remoteHasMoved(base: SyncBase, remote: SyncRemote): boolean {
-  if (typeof base.rev === "number" && base.rev > 0 && remote.rev > 0) return base.rev !== remote.rev;
+  if (typeof base.rev === "number" && base.rev > 0 && remote.rev > 0) return base.rev !== remote.rev || base.contentMac !== remote.contentMac;
   return base.contentMac !== remote.contentMac;
 }
 
