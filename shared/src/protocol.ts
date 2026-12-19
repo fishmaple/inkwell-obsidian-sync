@@ -114,7 +114,21 @@ export interface SignedTransfer {
   headers?: Record<string, string>;
 }
 
+export interface SyncPolicy {
+  checkpointBytes: number;
+  inlineBytes: number;
+  deltaBytes: number;
+  deltaEdits: number;
+  deltaAgeMs: number;
+  snapshotBytes: number;
+  verifyMs: number;
+  batchBytes: number;
+}
+export interface DeltaHead { baseMac: string; edits: number; startedAt: number; bytes: number }
+export interface LiveDelta { baseMac: string; patchCipher: PayloadCipher }
+
 export interface DownloadUrl extends SignedTransfer {
+  liveDelta?: LiveDelta;
   pathCipher: PayloadCipher;
   contentMac: string;
   size: number;

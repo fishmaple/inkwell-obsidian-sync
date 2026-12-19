@@ -32,6 +32,7 @@ export interface ServerHealth {
   oidc: boolean;
   devLogin: boolean;
   batchSize?: number;
+  syncPolicy?: import("../shared/src/protocol").SyncPolicy;
 }
 
 export interface Bootstrap {
@@ -98,7 +99,12 @@ export interface BatchUploadRequest {
 export type BatchUploadOutcome =
   | { fileId: string; result: PutResult & { versionId?: string; historyKind?: VersionKind; flush?: FlushWindow } }
   | { fileId: string; conflict: SyncConflictError }
-  | { fileId: string; error: Error };
+  | { fileId: string; error: Error; status?: number };
+
+export function includeCheckpoint(policy: import("../shared/src/protocol").SyncPolicy | undefined, bytes: number, inline: boolean) {
+  if (!policy) return bytes <= 512 * 1024;
+  return !inline && policy.inlineBytes > 0 && bytes >= policy.inlineBytes && bytes < policy.checkpointBytes;
+}
 
 export class SyncClient {
   constructor(
@@ -134,6 +140,7 @@ export class SyncClient {
       patchCipher?: PayloadCipher;
     },
     inline = false,
+    policy?: import("../shared/src/protocol").SyncPolicy,
   ): Promise<PutResult & { versionId?: string; historyKind?: VersionKind; flush?: FlushWindow }> {
     const content = JSON.stringify(payload.contentCipher);
     const bytes = new TextEncoder().encode(content).byteLength;
@@ -166,11 +173,12 @@ export class SyncClient {
       parentRev,
       parent_rev: parentRev,
       blobBytes: bytes,
+      blobHash: sha256Hex(content),
       ...(history?.syncTrigger ? { syncTrigger: history.syncTrigger } : {}),
       ...(typeof history?.autoLimit === "number" ? { autoLimit: history.autoLimit } : {}),
       ...(history?.historyKind ? { historyKind: history.historyKind } : {}),
       ...(history?.patchCipher ? { patchCipher: history.patchCipher } : {}),
-      ...(history?.historyKind === "checkpoint" && bytes <= 512 * 1024
+      ...(history?.historyKind === "checkpoint" && includeCheckpoint(policy, bytes, inline)
         ? { checkpointCipher: payload.contentCipher }
         : {}),
     }), this.onRetry);
@@ -196,14 +204,19 @@ export class SyncClient {
     };
   }
 
+  deltaHeads(vault: string): Promise<{ heads: Record<string, import("../shared/src/protocol").DeltaHead>; now: number }> {
+    return this.authed("GET", "/api/v1/delta-heads?vault=" + encodeURIComponent(vault));
+  }
+
   async putObjects(requests: BatchUploadRequest[], concurrency = 10, signal?: AbortSignal): Promise<BatchUploadOutcome[]> {
     if (requests.length === 0) return [];
     if (signal?.aborted) throw new SyncCancelledError();
     const first = requests[0];
     const vault = String(first.commit.vaultId ?? first.commit.vault ?? "");
     const urlStarted = Date.now();
-    const listed = await this.urlList(vault, {
-      uploads: requests.map((item) => ({
+    const full = requests.filter(item => !item.commit.liveDelta);
+    const listed: UrlListResponse = !full.length ? { downloads: [], uploads: [], conflicts: [], missing: [] } : await this.urlList(vault, {
+      uploads: full.map((item) => ({
         fileId: item.fileId,
         parentRev: item.parentRev,
         bytes: item.bytes,
@@ -226,7 +239,7 @@ export class SyncClient {
         });
         continue;
       }
-      if (!uploads.has(item.fileId)) {
+      if (!item.commit.liveDelta && !uploads.has(item.fileId)) {
         outcomes.set(item.fileId, { fileId: item.fileId, error: new Error("The server did not return an upload URL") });
       }
     }
@@ -234,7 +247,7 @@ export class SyncClient {
     await runPoolMap(pending, concurrency, async (item) => {
       if (signal?.aborted) throw new SyncCancelledError();
       const upload = uploads.get(item.fileId);
-      if (!upload) return;
+      if (!upload) { item.onUploaded?.(); return; }
       const putStarted = Date.now();
       const label = item.label ?? item.fileId.slice(0, 12);
       const heartbeat = window.setInterval(() => {
@@ -269,7 +282,7 @@ export class SyncClient {
     }, JSON.stringify({
       commits: committed.map((item) => ({
         fileId: item.fileId,
-        body: { ...item.commit, blobBytes: item.bytes },
+        body: { ...item.commit, blobBytes: item.bytes, blobHash: item.commit.liveDelta ? undefined : item.sha256 },
       })),
     }), this.onRetry), signal);
     if (Date.now() - commitStarted >= 2_000) {
@@ -319,7 +332,7 @@ export class SyncClient {
         });
       } else {
         const message = typeof payload?.error === "string" ? payload.error : `Commit failed (${result.status})`;
-        outcomes.set(item.fileId, { fileId: item.fileId, error: new Error(message) });
+        outcomes.set(item.fileId, { fileId: item.fileId, status: result.status, error: new Error(message) });
       }
     }
     return finalOutcomes(requests, outcomes);
@@ -372,14 +385,6 @@ export class SyncClient {
     return this.authed("GET", `/api/v1/vaults/${encodeURIComponent(vaultId)}/history-flush${query}`);
   }
 
-  async getObject(fileId: string, vaultId: string): Promise<ObjectPayload> {
-    const listed = await this.urlList(vaultId, { downloads: [fileId] });
-    if (listed.missing.includes(fileId)) throw new Error("This file is not on the server");
-    const item = listed.downloads.find((entry) => entry.fileId === fileId);
-    if (!item) throw new Error("This file is not on the server");
-    return this.readObject(item);
-  }
-
   loginPassword(loginId: string, password: string): Promise<{ accountId: string; displayName: string; apiToken: string }> {
     return publicJson(this.host, "POST", "/api/v1/login", { loginId, password });
   }
@@ -407,22 +412,10 @@ export class SyncClient {
   urlList(vault: string, query: { downloads?: string[]; uploads?: { fileId: string; parentRev?: number | null; bytes: number; sha256?: string; inline?: boolean }[] }): Promise<UrlListResponse> {
     return this.authed<UrlListResponse>("POST", "/api/v1/urls", {
       vault,
+      cumulative: true,
       downloads: query.downloads ?? [],
       uploads: query.uploads ?? [],
     }).then(normalizeUrlList);
-  }
-
-  async readObject(item: DownloadUrl): Promise<ObjectPayload> {
-    const contentCipher = await this.fetchCipher(item.url, item.sha256);
-    return {
-      vault: "",
-      pathCipher: item.pathCipher,
-      contentCipher,
-      contentMac: item.contentMac,
-      size: item.size,
-      mtime: item.mtime,
-      encoding: item.encoding,
-    };
   }
 
   async fetchCipher(url: string, sha256?: string): Promise<PayloadCipher> {
@@ -489,8 +482,8 @@ export class SyncClient {
     };
   }
 
-  deleteObjects(vault: string, ids: string[], localCount: number, clearUnnamed = false): Promise<{ deleted: number }> {
-    return this.authed("POST", "/api/v1/deletions", { vault, ids, localCount, clearUnnamed });
+  deleteObjects(vault: string, ids: string[], localCount: number, clearUnnamed = false, expected?: Record<string, number>): Promise<{ deleted: number }> {
+    return this.authed("POST", "/api/v1/deletions", { vault, ids, localCount, clearUnnamed, expected });
   }
 
   deleteVault(vaultId: string): Promise<{ ok: boolean; deleted: number }> {

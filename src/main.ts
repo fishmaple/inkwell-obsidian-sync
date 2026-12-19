@@ -166,6 +166,7 @@ export default class InkwellPlugin extends Plugin {
   private stopTimer: (() => void) | null = null;
   private statusBar: HTMLElement | null = null;
   private ribbonEl: HTMLElement | null = null;
+  readonly verifiedFiles = new Map<string, { mac: string; at: number; size: number; mtime: number }>();
   private dirtyPaths = new Set<string>();
   private tooltipTimer: number | null = null;
   private pendingLogin: { host: string; state: string; expiresAt: number } | null = null;
@@ -225,7 +226,8 @@ export default class InkwellPlugin extends Plugin {
       },
     });
 
-    const bump = () => {
+    const bump = (changed: { path: string }) => {
+      this.verifiedFiles.delete(changed.path);
       const file = this.app.workspace.getActiveFile();
       if (file) this.dirtyPaths.delete(file.path);
       this.refreshLiveStatus();
@@ -234,6 +236,8 @@ export default class InkwellPlugin extends Plugin {
     this.registerEvent(this.app.vault.on("modify", bump));
     this.registerEvent(this.app.vault.on("delete", bump));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      this.verifiedFiles.delete(oldPath);
+      this.verifiedFiles.delete(file.path);
       if (file instanceof TFile) {
         for (const entry of Object.values(this.settings.index)) {
           if (entry.path !== oldPath) continue;
