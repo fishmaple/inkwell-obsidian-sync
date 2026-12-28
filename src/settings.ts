@@ -3,7 +3,7 @@ import { Modal, Notice, PluginSettingTab, Setting, setIcon, type App } from "obs
 import { randomSecret } from "../shared/src/codec";
 import type { VaultStat } from "../shared/src/protocol";
 import { DuplicateVaultError, SyncClient, fetchHealth, openExternal, resolveSyncHost } from "./client";
-import { BUSINESS_SERVER_HOST, OFFICIAL_WEBSITE, OPEN_SOURCE_REPO, hostForServerKind, type ServerKind } from "./server-mode";
+import { businessLoginUrl, BUSINESS_SERVER_HOST, OFFICIAL_WEBSITE, OPEN_SOURCE_REPO, hostForServerKind, type ServerKind } from "./server-mode";
 import { t, formatVaultMeta } from "./i18n";
 import { canSealSecrets } from "./local-secret";
 import { isDesktopApp } from "./obsidian-dir";
@@ -78,18 +78,7 @@ export class InkwellSettingTab extends PluginSettingTab {
       });
     });
 
-    if (kind === "business") {
-      const business = new Setting(containerEl)
-        .setName(t("businessServer"))
-        .setDesc(t("businessServerDesc", { host: BUSINESS_SERVER_HOST }));
-      if (!loggedIn) {
-        business.addButton((button) => {
-          button.setButtonText(t("businessLogin")).setCta().onClick(() => {
-            void this.loginBusiness();
-          });
-        });
-      }
-    } else if (kind === "self_hosted") {
+    if (kind === "self_hosted") {
       const host = new Setting(containerEl)
         .setName(t("host"))
         .setDesc(t("hostDesc"));
@@ -117,17 +106,16 @@ export class InkwellSettingTab extends PluginSettingTab {
       account.setDesc(t("notLoggedIn"));
       account.addButton((button) => {
         button.setButtonText(t("login")).setCta().onClick(() => {
-          if (kind === "business") {
-            new Notice(t("businessComingSoon"));
-            return;
-          }
+          if (kind === "business") return this.loginBusiness();
           new LoginModal(this.app, this.plugin, () => this.display()).open();
         });
       });
     } else {
       account.setDesc("");
       const shown = this.plugin.settings.loginCode || t("accountCodeMissing");
-      account.descEl.createDiv({ text: t("accountCodeLine", { code: shown }) });
+      account.descEl.createDiv({ text: kind === "business"
+        ? this.plugin.settings.displayName || this.plugin.settings.accountId
+        : t("accountCodeLine", { code: shown }) });
       account.addButton((button) => {
         button.setButtonText(t("logout")).onClick(() => {
           this.confirmLogout();
@@ -319,7 +307,7 @@ export class InkwellSettingTab extends PluginSettingTab {
       .setName(t("about"))
       .setDesc(t("aboutDesc", { version: this.plugin.manifest.version }))
       .addButton((button) => {
-        button.setButtonText(t("openWebsite")).onClick(() => openExternal(OFFICIAL_WEBSITE));
+        button.setButtonText(t("openWebsite")).onClick(() => openExternal(kind === "business" ? BUSINESS_SERVER_HOST : OFFICIAL_WEBSITE));
       });
 
     this.progressEl = containerEl.createDiv({ cls: "inkwell-progress-card" });
@@ -491,11 +479,24 @@ export class InkwellSettingTab extends PluginSettingTab {
     }
   }
 
-  private async loginBusiness(): Promise<void> {
-    new Notice(t("businessComingSoon"));
+  private loginBusiness(): void {
+    if (this.plugin.settings.host !== BUSINESS_SERVER_HOST) {
+      new Notice(t("loginMismatch"));
+      return;
+    }
+    this.plugin.beginLogin();
+    try {
+      const state = randomSecret();
+      this.plugin.armLogin(BUSINESS_SERVER_HOST, state);
+      openExternal(businessLoginUrl(state, this.app.vault.getName()));
+      new Notice(t("loginBrowser"));
+    } catch (error) {
+      new Notice(error instanceof Error ? error.message : t("cannotOpen"));
+    }
   }
 
   private clearLoginForHostChange(): void {
+    this.plugin.beginLogin();
     if (!this.plugin.settings.apiToken.trim()) return;
     this.plugin.rememberBinding();
     this.plugin.clearFileIndex();

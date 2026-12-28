@@ -615,19 +615,21 @@ export default class InkwellPlugin extends Plugin {
 
   async completeProtocolLogin(params: ObsidianProtocolData): Promise<void> {
     const pending = this.pendingLogin;
-    this.pendingLogin = null;
     const code = params.code ?? "";
     const state = params.state ?? "";
     if (!pending || pending.expiresAt < Date.now()) {
       new Notice(t("loginTimeout"));
       return;
     }
-    if (!code || state !== pending.state) {
+    if (!code || state !== pending.state || pending.host !== this.settings.host) {
       new Notice(t("loginMismatch"));
       return;
     }
+    this.pendingLogin = null;
+    const attempt = this.loginToken;
     try {
       const result = await exchangeLogin(pending.host, code, state);
+      if (!this.isLoginCurrent(attempt) || pending.host !== this.settings.host) return;
       if (!result.accountId || !result.apiToken) throw new Error(t("loginEmpty"));
       this.setLogin(result.accountId, result.apiToken, result.displayName ?? "");
       await this.saveSettings();
@@ -642,6 +644,7 @@ export default class InkwellPlugin extends Plugin {
   }
 
   beginLogin(): number {
+    this.pendingLogin = null;
     this.loginToken += 1;
     return this.loginToken;
   }

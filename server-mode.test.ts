@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BUSINESS_SERVER_HOST, hostForServerKind, migrateLegacyHost, resolveStoredServerChoice, serverKindForHost } from "./src/server-mode";
+import { businessLoginUrl, BUSINESS_SERVER_HOST, hostForServerKind, migrateLegacyHost, resolveStoredServerChoice, serverKindForHost } from "./src/server-mode";
 
 test("an empty host means no server has been chosen", () => {
   assert.equal(serverKindForHost(""), "");
@@ -51,4 +51,10 @@ test("legacy logins are migrated to the old default as self hosted", () => {
     serverKind: "self_hosted",
     selfHostedHost: "https://e2e.fishmaple.cn",
   });
+});
+
+test("business login binds the callback to the initiating vault and state", () => {
+  const url = new URL(businessLoginUrl("s".repeat(43), "工作 & 生活#1"));
+  assert.equal(url.origin + url.pathname, BUSINESS_SERVER_HOST + "/login");
+  assert.deepEqual(Object.fromEntries(url.searchParams), { return: "obsidian", state: "s".repeat(43), vault: "工作 & 生活#1" });
 });

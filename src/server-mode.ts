@@ -60,3 +60,9 @@ export function resolveStoredServerChoice(input: StoredServerChoice): {
     selfHostedHost: storedSelf || (serverKind === "self_hosted" ? resolvedHost : ""),
   };
 }
+
+/** Only the fixed hosted origin can receive a Business sign-in request. */
+export function businessLoginUrl(state: string, vault: string): string {
+  const query = new URLSearchParams({ return: "obsidian", state, vault });
+  return BUSINESS_SERVER_HOST + "/login?" + query;
+}
