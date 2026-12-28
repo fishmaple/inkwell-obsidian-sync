@@ -1,3 +1,5 @@
+import { Bases, envelope } from "./cumulative";
+import type { SyncPolicy, DeltaHead } from "../shared/src/protocol";
 import { FileSystemAdapter, Modal, Notice, TFile, type App, type Vault } from "obsidian";
 import { bytesToBase64, randomBytes } from "../shared/src/codec";
 import { contentMac, deriveKeys, fileIdForPath, openBytes, plainFileId, plainMac, sealBytes } from "../shared/src/crypto";
@@ -13,7 +15,7 @@ import {
   rememberCheckpointRetry,
   type CheckpointFlushCounts,
 } from "./checkpoint-retry";
-import { SyncClient, SyncConflictError, fetchBootstrap, fetchHealth, openExternal, resolveSyncHost, sha256Hex, type BatchUploadRequest } from "./client";
+import { includeCheckpoint, SyncClient, SyncConflictError, fetchBootstrap, fetchHealth, openExternal, resolveSyncHost, sha256Hex, type BatchUploadRequest } from "./client";
 import { throwIfCancelled, type SyncRun } from "./cancel";
 import { askConflict, type ConflictChoice, type ConflictView } from "./conflict";
 import { excludedPath } from "./exclude";
@@ -254,7 +256,13 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   }
   const files = await collectLocalFiles(plugin);
   throwIfCancelled(run);
-  const loaded = await loadRemote(plugin, ready);
+  const policy = ready.bases.policy;
+  const [loaded, state] = await Promise.all([loadRemote(plugin, ready),
+    policy ? ready.client.deltaHeads(ready.vaultId) : undefined]);
+  if (state) {
+    ready.heads = state.heads;
+    ready.clockOffset = state.now - Date.now();
+  }
   throwIfCancelled(run);
   const remote = loaded.remote;
   const seen = new Set<string>();
@@ -283,15 +291,31 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     seen.add(fileId);
     const cached = index[fileId];
     const remoteFile = remote.get(fileId) ?? null;
+    const head = ready.heads[fileId];
+    const due = !!(policy && head && (Date.now() + ready.clockOffset - head.startedAt >= policy.deltaAgeMs ||
+      head.bytes >= policy.deltaBytes || head.edits >= policy.deltaEdits || file.size > policy.snapshotBytes));
+    const verified = plugin.verifiedFiles.get(file.path);
+    if (policy && ready.syncTrigger === "auto" && !file.config && !due && verified && cached && remoteFile &&
+        cached.path === file.path && !cached.pathDirty && cached.encoding === encoding && remoteFile.encoding === encoding &&
+        remoteFile.contentMac === cached.contentMac && verified.mac === cached.contentMac && cached.rev === remoteRev(remoteFile) &&
+        file.size === verified.size && file.mtime === verified.mtime && Date.now() - verified.at < policy.verifyMs) {
+      unchanged++;
+      continue;
+    }
+    const mark = { mac: "", at: Date.now(), size: file.size, mtime: file.mtime };
+    // Events during the asynchronous read remove the marker before it becomes usable.
+    if (!file.config && policy) plugin.verifiedFiles.set(file.path, mark);
     const plain = new Uint8Array(await file.readBinary());
     const mac = await fingerprint(ready, plain);
+    mark.mac = mac;
     const action = decideSyncAction({
       local: { contentMac: mac, encoding },
       remote: remoteSide(remoteFile),
       base: baseOf(cached),
     });
     const pathDirty = cached?.path === file.path && cached.pathDirty === true;
-    if (action.type === "unchanged" && !pathDirty) {
+    if (action.type === "unchanged" && !pathDirty && !due) {
+      if (!head) await ready.bases.save(fileId, mac, plain);
       index[fileId] = syncedEntry(file.path, file.mtime, file.size, mac, encoding, remoteRev(remoteFile ?? {}) || cached?.rev);
       unchanged++;
       continue;
@@ -316,7 +340,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
       downloads.push({ file: remoteFile, countMiss: true });
       continue;
     }
-    if (action.type === "upload" || (action.type === "unchanged" && pathDirty)) {
+    if (action.type === "upload" || (action.type === "unchanged" && (pathDirty || due))) {
       if (plain.byteLength > fileLimit(plugin)) {
         skippedLarge.push(file.path);
         continue;
@@ -445,7 +469,9 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
 
   if (remoteDeletes.length > 0) {
     throwIfCancelled(run);
-    await ready.client.deleteObjects(ready.vaultName, remoteDeletes, files.length);
+    await ready.client.deleteObjects(ready.vaultName, remoteDeletes, files.length, false,
+      policy ? Object.fromEntries(remoteDeletes.map(id => [id, remoteRev(remote.get(id) ?? {})])) : undefined);
+    await Promise.all(remoteDeletes.map(id => ready.bases.forget(id)));
     for (const fileId of remoteDeletes) delete index[fileId];
     removed += remoteDeletes.length;
   }
@@ -505,16 +531,37 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
       }));
       throwIfCancelled(run);
       const putBatchStarted = Date.now();
-      const outcomes = await ready.client.putObjects(prepared.map((item) => item.prepared.request), parallel, run?.signal);
+      const outcomes = [];
+      let group: BatchUploadRequest[] = [];
+      let used = 0;
+      for (const { prepared: { request } } of prepared) {
+        const cost = new TextEncoder().encode(JSON.stringify(request.commit)).length + request.fileId.length + 160;
+        if (policy && group.length && used + cost > policy.batchBytes) {
+          outcomes.push(...await ready.client.putObjects(group, parallel, run?.signal));
+          group = [];
+          used = 0;
+        }
+        group.push(request);
+        used += cost;
+      }
+      outcomes.push(...await ready.client.putObjects(group, parallel, run?.signal));
       throwIfCancelled(run);
       console.log(`[inkwell][perf] upload batch PUTs complete files=${batch.length} ms=${Date.now() - putBatchStarted}`);
       const byFile = new Map(prepared.map((item) => [item.prepared.request.fileId, item]));
-      for (const outcome of outcomes) {
+      for (let outcome of outcomes) {
         const item = byFile.get(outcome.fileId);
         if (!item) continue;
         const { input, index: uploadIndex } = item.entry;
+        // The age limit may have passed after the metadata check. Retry once under the same CAS.
+        if ("error" in outcome && outcome.status === 428 && item.prepared.request.commit.liveDelta) {
+          item.prepared = await prepareUpload(ready, input, () => {}, true);
+          [outcome] = await ready.client.putObjects([item.prepared.request], parallel, run?.signal);
+        }
         if ("result" in outcome) {
           const result = outcome.result;
+          if (!item.prepared.request.commit.liveDelta) {
+            await ready.bases.save(input.fileId, input.mac, input.plain, item.prepared.contentCipher);
+          }
           index[input.fileId] = syncedEntry(input.path, input.mtime, input.size, input.mac, input.encoding, result.rev || input.remote?.rev);
           uploaded++;
           if (item.prepared.request.commit.historyKind === "delta" && result.historyKind !== "checkpoint" && result.flush?.due && result.rev > 0) {
@@ -525,7 +572,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
               mtime: result.mtime,
               encoding: result.encoding,
             };
-            const checkpoint = await storeCheckpoint(ready, input.fileId, item.prepared.contentCipher, tip);
+            const checkpoint = await storeCheckpoint(ready, input.fileId, item.prepared.contentCipher!, tip);
             noteCheckpoint(checkpoint, input.fileId, tip);
           }
         } else if ("conflict" in outcome) {
@@ -759,7 +806,8 @@ async function putFile(
     mtime,
     encoding,
     parentRev,
-  }, history, isInlineObsidianConfigPath(path));
+  }, history, isInlineObsidianConfigPath(path), ready.bases.policy);
+  await ready.bases.save(fileId, mac, plain, contentCipher);
   if (history.historyKind === "delta" && result.historyKind !== "checkpoint" && result.flush?.due && result.rev > 0) {
     const tip = {
       rev: result.rev,
@@ -776,19 +824,23 @@ async function putFile(
 
 interface PreparedUpload {
   request: BatchUploadRequest;
-  contentCipher: PayloadCipher;
+  contentCipher?: PayloadCipher;
 }
 
 async function prepareUpload(
   ready: ReadyClient,
   input: Parameters<typeof uploadTracked>[3],
   onUploaded: () => void,
+  forceFull = false,
 ): Promise<PreparedUpload> {
-  const contentCipher = ready.keys
-    ? await sealBytes(ready.keys.encKey, input.plain, bodyAad(input.fileId), true)
-    : { v: 0 as const, raw: bytesToBase64(input.plain) };
+  const head = ready.heads[input.fileId];
+  const liveDelta = !forceFull && input.parentRev && !input.renamed && input.remote && input.remote.encoding === input.encoding &&
+    input.remote.contentMac === input.base?.contentMac && input.remote.contentMac !== input.mac
+    ? await ready.bases.delta(input.fileId, input.remote.contentMac, input.plain, head, Date.now() + ready.clockOffset)
+    : undefined;
+  const contentCipher = liveDelta ? undefined : await envelope(ready.keys, input.plain, bodyAad(input.fileId));
   const history = await historyUpload(ready, input.fileId, input.plain, input.parentRev);
-  const content = JSON.stringify(contentCipher);
+  const content = contentCipher ? JSON.stringify(contentCipher) : "";
   const bytes = new TextEncoder().encode(content).byteLength;
   const pathCipher = ready.keys
     ? await sealBytes(ready.keys.encKey, new TextEncoder().encode(input.path), `path:${input.fileId}`, true)
@@ -799,9 +851,11 @@ async function prepareUpload(
     pathCipher,
     pathMac: await fingerprint(ready, new TextEncoder().encode(input.path)),
     renamed: input.renamed === true,
-    contentCipher,
+    liveDelta,
+    compact: !!head && !liveDelta,
+    parentMac: input.parentRev ? input.remote?.contentMac : undefined,
     contentMac: input.mac,
-    size: input.size,
+    size: input.plain.length,
     mtime: input.mtime,
     encoding: input.encoding,
     parentRev: input.parentRev,
@@ -810,7 +864,7 @@ async function prepareUpload(
     ...(typeof history.autoLimit === "number" ? { autoLimit: history.autoLimit } : {}),
     ...(history.historyKind ? { historyKind: history.historyKind } : {}),
     ...(history.patchCipher ? { patchCipher: history.patchCipher } : {}),
-    ...(history.historyKind === "checkpoint" && bytes <= 512 * 1024
+    ...(history.historyKind === "checkpoint" && includeCheckpoint(ready.bases.policy, bytes, input.inline ?? isInlineObsidianConfigPath(input.path))
       ? { checkpointCipher: contentCipher }
       : {}),
   };
@@ -838,7 +892,7 @@ async function historyUpload(
 ): Promise<{ syncTrigger: SyncTrigger; autoLimit: number; historyKind: "delta" | "checkpoint"; patchCipher?: PayloadCipher }> {
   const syncTrigger = ready.syncTrigger;
   const autoLimit = ready.autoLimitFor(fileId);
-  if (planHistoryKind({ syncTrigger, hasParent: parentRev !== null, patchBytes: parentRev === null ? null : 0 }) === "checkpoint") {
+  if (ready.bases.policy || planHistoryKind({ syncTrigger, hasParent: parentRev !== null, patchBytes: parentRev === null ? null : 0 }) === "checkpoint") {
     return { syncTrigger, autoLimit, historyKind: "checkpoint" };
   }
   try {
@@ -1139,8 +1193,15 @@ async function pendingFromError(
 }
 
 async function downloadPlain(ready: ReadyClient, fileId: string): Promise<Uint8Array> {
-  const stored = await ready.client.getObject(fileId, ready.vaultId);
-  return openBytes(ready.keys?.encKey ?? null, stored.contentCipher, `body:${fileId}`);
+  const item = await downloadItem(ready, fileId);
+  return ready.bases.materialize(item, () => ready.client.fetchCipher(item.url, item.sha256));
+}
+
+async function downloadItem(ready: ReadyClient, fileId: string) {
+  const page = await ready.client.urlList(ready.vaultId, { downloads: [fileId] });
+  const item = page.downloads.find(entry => entry.fileId === fileId);
+  if (!item) throw new Error("This file is not on the server");
+  return item;
 }
 
 function isMissingFile(error: unknown): boolean {
@@ -1196,7 +1257,8 @@ async function applyConflict(
   }
   if (item.kind === "local-deleted") {
     if (choice.action === "local") {
-      await ready.client.deleteObjects(ready.vaultName, [item.fileId], plugin.app.vault.getFiles().length);
+      await ready.client.deleteObjects(ready.vaultName, [item.fileId], plugin.app.vault.getFiles().length, false,
+        item.remote ? { [item.fileId]: remoteRev(item.remote) } : undefined);
       delete index[item.fileId];
       return "resolved";
     }
@@ -1371,12 +1433,15 @@ async function pullRemote(
   if (remoteFile.size > fileLimit(plugin)) return false;
   const known = index[remoteFile.fileId]?.path;
   if (known && !shouldSync(plugin, known)) return false;
-  const stored = await ready.client.getObject(remoteFile.fileId, ready.vaultId);
+  const stored = await downloadItem(ready, remoteFile.fileId);
+  if (stored.contentMac !== remoteFile.contentMac || remoteRev(stored) !== remoteRev(remoteFile)) {
+    throw new Error("Remote changed during download. Sync again.");
+  }
   const path = safeVaultPath(new TextDecoder().decode(
     await openBytes(ready.keys?.encKey ?? null, stored.pathCipher, `path:${remoteFile.fileId}`),
   ), plugin.settings.obsidianConfig, plugin.app.vault.configDir || ".obsidian");
   if (!shouldSync(plugin, path)) return false;
-  const data = await openBytes(ready.keys?.encKey ?? null, stored.contentCipher, `body:${remoteFile.fileId}`);
+  const data = await ready.bases.materialize(stored, () => ready.client.fetchCipher(stored.url, stored.sha256));
   await enqueue(async () => {
     const currentPath = known && known !== path ? known : "";
     const current = currentPath ? plugin.app.vault.getAbstractFileByPath(currentPath) : null;
@@ -1473,22 +1538,21 @@ export async function restoreVault(
       return item;
     });
     await transferWindow(ordered, clampTransferParallel(plugin.settings.transferParallel), async (item) => {
-      const contentCipher = await client.fetchCipher(item.url);
+      const bases = new Bases("", item.encoding === "plain" ? null : keys);
       const path = safeVaultPath(new TextDecoder().decode(
         await openBytes(keys?.encKey ?? null, item.pathCipher, `path:${item.fileId}`),
       ), plugin.settings.obsidianConfig, plugin.app.vault.configDir || ".obsidian", true);
-      const data = await openBytes(keys?.encKey ?? null, contentCipher, `body:${item.fileId}`);
+      const data = await bases.materialize(item, () => client.fetchCipher(item.url, item.sha256));
       return { item, path, data };
     }, async (loaded) => {
       if (mode === "create") writeOutside(destination, loaded.path, loaded.data);
       else await writeVaultFile(plugin.app.vault, loaded.path, loaded.data);
-      const file = chunk.find((entry) => entry.fileId === loaded.item.fileId);
       written.push({
         path: loaded.path,
         fileId: loaded.item.fileId,
         contentMac: loaded.item.contentMac,
         encoding: loaded.item.encoding,
-        rev: remoteRev(file ?? loaded.item),
+        rev: remoteRev(loaded.item),
       });
       restored++;
       plugin.setStatus(t("restoreProgress", { done: restored, total }));
@@ -1736,6 +1800,9 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
   vaultId: string;
   syncTrigger: "auto" | "manual";
   batchSize: number;
+  bases: Bases;
+  heads: Record<string, DeltaHead>;
+  clockOffset: number;
   autoLimitFor: (fileId: string) => number;
 }> {
   const token = plugin.settings.apiToken.trim();
@@ -1748,8 +1815,10 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
   await plugin.alignEncryptionWithRemote();
   const host = resolveSyncHost(plugin.settings.host);
   let batchSize = 100;
+  let policy: SyncPolicy | undefined;
   try {
     const health = await fetchHealth(host);
+    policy = health.syncPolicy;
     if (typeof health.batchSize === "number" && health.batchSize > 0) {
       batchSize = Math.min(200, Math.max(1, Math.floor(health.batchSize)));
     }
@@ -1765,6 +1834,9 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
     vaultId,
     syncTrigger,
     batchSize,
+    bases: new Bases(JSON.stringify([host, plugin.settings.accountId, vaultId]), keys, policy),
+    heads: {},
+    clockOffset: 0,
     autoLimitFor: (fileId: string) => {
       const override = plugin.settings.versionLimitOverrides[fileId];
       return clampAutoVersionLimit(typeof override === "number" ? override : plugin.settings.autoVersionLimit);

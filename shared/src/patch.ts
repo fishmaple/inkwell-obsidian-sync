@@ -34,9 +34,23 @@ export function diffBytes(base: Uint8Array, next: Uint8Array): Uint8Array {
   return best;
 }
 
-export function applyPatch(base: Uint8Array, patch: Uint8Array): Uint8Array {
+// Validate an unencrypted patch without loading the physical object.
+export function validatePatch(patch: Uint8Array, baseSize: number, expectedSize: number) {
   const ops = decode(patch);
-  if (ops.length === 0) return base.slice();
+  let size = ops.length ? 0 : baseSize;
+  for (const op of ops) {
+    if (op.t === "copy" && op.from + op.len > baseSize) throw new Error("Patch copy is outside the base");
+    size += op.t === "copy" ? op.len : op.data.length;
+  }
+  if (size !== expectedSize) throw new Error("Patch size mismatch");
+}
+
+export function applyPatch(base: Uint8Array, patch: Uint8Array, limit = Number.MAX_SAFE_INTEGER): Uint8Array {
+  const ops = decode(patch);
+  if (ops.length === 0) {
+    if (base.length > limit) throw new Error("Patch exceeds declared size");
+    return base.slice();
+  }
   let total = 0;
   const parts: Uint8Array[] = [];
   for (const op of ops) {
@@ -51,6 +65,7 @@ export function applyPatch(base: Uint8Array, patch: Uint8Array): Uint8Array {
     parts.push(op.data);
     total += op.data.byteLength;
   }
+  if (total > limit) throw new Error("Patch exceeds declared size");
   const out = new Uint8Array(total);
   let offset = 0;
   for (const part of parts) {
@@ -189,8 +204,8 @@ function writeU32(out: Uint8Array, offset: number, value: number): number {
 
 function readU32(bytes: Uint8Array, offset: number): number {
   if (offset + 4 > bytes.length) throw new Error("Patch is truncated");
-  return (bytes[offset] ?? 0)
+  return ((bytes[offset] ?? 0)
     | ((bytes[offset + 1] ?? 0) << 8)
     | ((bytes[offset + 2] ?? 0) << 16)
-    | ((bytes[offset + 3] ?? 0) << 24);
+    | ((bytes[offset + 3] ?? 0) << 24)) >>> 0;
 }
