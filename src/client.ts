@@ -121,6 +121,14 @@ export class SyncClient {
     return this.authed("GET", "/api/v1/account");
   }
 
+  timeline<T>(vaultId: string, at?: number, cursor?: number, summary = false): Promise<T> {
+    return this.authed("GET", "/api/v1/vaults/" + encodeURIComponent(vaultId) + "/timeline?" + new URLSearchParams(cursor !== undefined ? {cursor:String(cursor)} : at!==undefined ? {at:String(at)} : summary ? { summary:"1" } : {}));
+  }
+
+  timelineTrash(vaultId: string, fileId: string): Promise<DownloadUrl> {
+    return this.authed("GET", "/api/v1/vaults/" + encodeURIComponent(vaultId) + "/timeline?trash=" + encodeURIComponent(fileId));
+  }
+
   manifest(vault: string): Promise<Manifest> {
     return this.authed("GET", `/api/v1/manifest?vault=${encodeURIComponent(vault)}`);
   }
@@ -134,6 +142,7 @@ export class SyncClient {
     fileId: string,
     payload: ObjectPayload,
     history?: {
+      skipHistory?: boolean;
       syncTrigger?: SyncTrigger;
       autoLimit?: number;
       historyKind?: VersionKind;
@@ -162,6 +171,7 @@ export class SyncClient {
       "content-type": "application/json; charset=utf-8",
     }, JSON.stringify({
       vault: payload.vault,
+      skipHistory: payload.skipHistory === true || history?.skipHistory === true,
       vaultId: payload.vaultId,
       pathCipher: payload.pathCipher,
       pathMac: payload.pathMac,
@@ -204,8 +214,8 @@ export class SyncClient {
     };
   }
 
-  deltaHeads(vault: string): Promise<{ heads: Record<string, import("../shared/src/protocol").DeltaHead>; now: number }> {
-    return this.authed("GET", "/api/v1/delta-heads?vault=" + encodeURIComponent(vault));
+  deltaHeads(vault: string, fileId?: string): Promise<{ heads: Record<string, import("../shared/src/protocol").DeltaHead>; now: number }> {
+    return this.authed("GET", "/api/v1/delta-heads?vault=" + encodeURIComponent(vault) + (fileId ? "&file=" + encodeURIComponent(fileId) : ""));
   }
 
   async putObjects(requests: BatchUploadRequest[], concurrency = 10, signal?: AbortSignal): Promise<BatchUploadOutcome[]> {
@@ -432,8 +442,12 @@ export class SyncClient {
     }
   }
 
-  listVersions(fileId: string, vault: string): Promise<VersionListResponse> {
+  listVersions(fileId: string, vault: string, match?: {contentMac:string; encoding:string}): Promise<VersionListResponse> {
     const query = new URLSearchParams({ vault });
+    if (match) {
+      query.set("contentMac", match.contentMac);
+      query.set("encoding", match.encoding);
+    }
     return this.authed("GET", `/api/v1/files/${fileId}/versions?${query.toString()}`);
   }
 
@@ -482,8 +496,8 @@ export class SyncClient {
     };
   }
 
-  deleteObjects(vault: string, ids: string[], localCount: number, clearUnnamed = false, expected?: Record<string, number>): Promise<{ deleted: number }> {
-    return this.authed("POST", "/api/v1/deletions", { vault, ids, localCount, clearUnnamed, expected });
+  deleteObjects(vault: string, ids: string[], localCount: number, clearUnnamed = false, expected?: Record<string, number>, confirmed = false): Promise<{ deleted: number }> {
+    return this.authed("POST", "/api/v1/deletions", { vault, ids, localCount, clearUnnamed, expected, confirmed });
   }
 
   deleteVault(vaultId: string): Promise<{ ok: boolean; deleted: number }> {

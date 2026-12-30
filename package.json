@@ -2,12 +2,13 @@
   "name": "inkwell-sync",
   "description": "Inkwell Obsidian client.",
   "private": true,
-  "version": "0.4.0-beta",
+  "version": "0.4.2-beta",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "node esbuild.config.mjs production",
-    "typecheck": "tsc --noEmit",
-    "test": "tsx --test cumulative.test.ts checkpoint-retry.test.ts sync-mode.test.ts server-mode.test.ts shared-config.test.ts shared/src/crypto.test.ts shared/src/history.test.ts shared/src/patch.test.ts shared/src/merge.test.ts shared/src/reconcile.test.ts obsidian-config.test.ts exclude.test.ts",
+    "build": "node esbuild.config.mjs production && node cli/build.mjs",
+    "build:cli": "node cli/build.mjs",
+    "typecheck": "tsc --noEmit && tsc -p cli",
+    "test": "tsx --test activity.test.ts sync-plan.test.ts timeline.test.ts cumulative.test.ts checkpoint-retry.test.ts sync-mode.test.ts server-mode.test.ts shared-config.test.ts shared/src/crypto.test.ts shared/src/history.test.ts shared/src/patch.test.ts shared/src/merge.test.ts shared/src/reconcile.test.ts obsidian-config.test.ts exclude.test.ts",
     "install-vault": "node scripts/install-plugin.mjs"
   },
   "devDependencies": {

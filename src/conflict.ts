@@ -10,6 +10,7 @@ export interface ConflictView {
   localText: string | null;
   remoteText: string | null;
   baseRev: number | null;
+  baseText?: string | null;
   baseMac: string | null;
   remoteRev: number | null;
   remoteMac: string | null;
@@ -78,7 +79,7 @@ class ConflictModal extends Modal {
       this.contentEl.createEl("p", { text: t("conflictBinary") });
     }
     if (canMerge) {
-      const merged = previewMerge(view.localText ?? "", view.remoteText ?? "", null);
+      const merged = previewMerge(view.localText ?? "", view.remoteText ?? "", view.baseText ?? null);
       this.contentEl.createEl("p", { text: merged.threeWay ? t("conflictThreeWay") : t("conflictTwoWay"), cls: "inkwell-status-line" });
       this.mergeInput = this.contentEl.createEl("textarea", { cls: "inkwell-merge" });
       this.mergeInput.value = merged.text;

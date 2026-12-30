@@ -1,6 +1,13 @@
 import type { SyncPass } from "./sync-mode";
 
+export interface SyncFileRecord {
+  path: string;
+  action: "upload" | "download" | "delete-local" | "delete-remote" | "merge" | "conflict" | "failed" | "skip";
+  bytes: number;
+}
+
 export interface SyncRecord {
+  files?: SyncFileRecord[];
   startedAt: number;
   durationMs: number;
   manual: boolean;

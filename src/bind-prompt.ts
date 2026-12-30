@@ -12,6 +12,7 @@ class BindPrompt extends Modal {
   private choice = "";
   private nameInput: HTMLInputElement | null = null;
   private busy = false;
+  private encrypted = false;
 
   constructor(app: App, private readonly plugin: InkwellPlugin) {
     super(app);
@@ -89,9 +90,21 @@ class BindPrompt extends Modal {
       this.mark(list, create);
     };
 
+    const encryption = create.createEl("label", { cls:"inkwell-check" });
+    const encrypt = encryption.createEl("input", {type:"checkbox"});
+    encryption.createSpan({text:t("encrypt")});
+    encrypt.onchange = () => { this.encrypted = encrypt.checked; };
+    this.contentEl.createEl("p", {text:t("previewHint"),cls:"inkwell-status-line"});
+    const mode = this.contentEl.createEl("select");
+    for (const value of ["bidirectional", "push_only"] as const) {
+      mode.createEl("option", {value, text:t(value==="push_only"?"syncModePush":"syncModeBoth")});
+    }
+    mode.value = this.plugin.settings.syncMode;
+    const rules = this.contentEl.createEl("button", {text:t("syncSettings")});
+    rules.onclick = () => this.plugin.openSyncRules();
     const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
     const ok = actions.createEl("button", { text: t("bindConfirm"), cls: "mod-cta" });
-    ok.onclick = () => { void this.confirm(vaults); };
+    ok.onclick = () => { void this.confirm(vaults,mode.value); };
     const cancel = actions.createEl("button", { text: t("cancel") });
     cancel.onclick = () => this.close();
   }
@@ -101,7 +114,7 @@ class BindPrompt extends Modal {
     selected.addClass("is-selected");
   }
 
-  private async confirm(vaults: VaultStat[]): Promise<void> {
+  private async confirm(vaults: VaultStat[],mode: string): Promise<void> {
     if (this.busy) return;
     this.busy = true;
     try {
@@ -114,10 +127,12 @@ class BindPrompt extends Modal {
       } else {
         const name = (this.nameInput?.value ?? "").trim();
         if (!name || /[\u0000-\u001f\u007f\\/]/.test(name) || name.length > 120) throw new Error(t("badVaultName"));
-        const remote = await new SyncClient(resolveSyncHost(this.plugin.settings.host), token).ensureVault(name, false, true);
+        const remote = await new SyncClient(resolveSyncHost(this.plugin.settings.host), token).ensureVault(name, this.encrypted, true);
         if (!remote.id) throw new Error(t("needBind"));
         await this.plugin.bindVault(remote.name, remote.encrypted, remote.id);
       }
+      this.plugin.settings.syncMode = mode === "push_only" ? "push_only" : "bidirectional";
+      await this.plugin.saveSettings();
       this.close();
       this.plugin.onAccountFilled?.(this.plugin.settings.accountId);
       void this.plugin.syncNow(true);

@@ -5,7 +5,8 @@ export const PUBLIC_SERVER_HOST = "https://e2e.fishmaple.cn";
 export const PROTOCOL_VERSION = 1;
 export const MIN_SECRET_LENGTH = 16;
 export const MAX_FILE_BYTES = 256 * 1024 * 1024;
-export const MAX_BODY_BYTES = 320 * 1024 * 1024;
+// Reserve space for base64 expansion, encryption overhead and the JSON envelope.
+export const MAX_BODY_BYTES = Math.ceil((MAX_FILE_BYTES + 16) / 3) * 4 + 1024 * 1024;
 export const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 export const DEVICE_TTL_MS = 5 * 60 * 1000;
 export const PAIRING_TTL_MS = 10 * 60 * 1000;
@@ -50,6 +51,7 @@ export interface Manifest {
 }
 
 export interface ObjectPayload {
+  skipHistory?: boolean;
   vault: string;
   vaultId?: string;
   pathCipher: PayloadCipher;
@@ -115,6 +117,11 @@ export interface SignedTransfer {
 }
 
 export interface SyncPolicy {
+  deleteLimit?: number;
+  deletePercent?: number;
+  deleteMin?: number;
+  emptyWriteLimit?: number;
+  overwriteLimit?: number;
   checkpointBytes: number;
   inlineBytes: number;
   deltaBytes: number;

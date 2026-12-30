@@ -1,11 +1,13 @@
+import { EditQueue } from "./activity";
+import { openTimeMachine, openDuplicates } from "./time-machine";
 import { loadSyncLog, prependSyncRecord, type SyncRecord } from "./sync-log";
-import { Notice, Plugin, TFile, type ObsidianProtocolData } from "obsidian";
+import { MarkdownView, Notice, Plugin, TFile, type ObsidianProtocolData } from "obsidian";
 import { clampAutoVersionLimit } from "../shared/src/history";
-import { SyncCancelledError, type SyncRun } from "./cancel";
+import { UnsafeSyncError, SyncCancelledError, type SyncRun } from "./cancel";
 import { normalizeCheckpointRetries, type CheckpointRetry } from "./checkpoint-retry";
 import { MIN_SECRET_LENGTH } from "../shared/src/protocol";
 import { SyncClient, SessionExpiredError, exchangeLogin, resolveSyncHost } from "./client";
-import { clampMaxFileBytes, clampNonNegative, clampTrashDays } from "./limits";
+import { DEFAULT_MAX_FILE_BYTES, clampMaxFileBytes, clampNonNegative, clampTrashDays } from "./limits";
 import { offerGitignore } from "./gitignore-prompt";
 import { t } from "./i18n";
 import { openLocal, sealLocal } from "./local-secret";
@@ -16,7 +18,7 @@ import { hasActiveBinding } from "./binding";
 import { allSuffixes } from "./file-kinds";
 import { DEFAULT_OBSIDIAN_CONFIG, normalizeObsidianConfig, type ObsidianConfigSettings } from "./obsidian-config";
 import { FileHistoryModal } from "./history";
-import { InkwellSettingTab } from "./settings";
+import { InkwellSettingTab, SyncSettingsModal } from "./settings";
 import { formatLiveStatus, normalizeSyncMode, passForPull, passForSync, shouldNoticePendingPull, showsPullCommand, statusBarActivatesPull, type SyncMode } from "./sync-mode";
 import { RestoreModal, clampTransferParallel, isPathSyncSelected, isSyncablePath, propagatePlugin, pushVault, restoreVault, type RestoreMode } from "./sync";
 
@@ -95,6 +97,7 @@ export interface SyncSettings {
   lastSyncAt: number | null;
   lastSyncSummary: string;
   syncLog: SyncRecord[];
+  pendingPreview: boolean;
   gitignorePrompted: boolean;
   /** Change-log cursor for the bound vault. Null until a full snapshot has been applied. */
   changeCursor: number | null;
@@ -124,7 +127,7 @@ const DEFAULT_SETTINGS: SyncSettings = {
   autoSyncSeconds: 30,
   transferParallel: 10,
   excludePatterns: [],
-  maxFileBytes: 16 * 1024 * 1024,
+  maxFileBytes: DEFAULT_MAX_FILE_BYTES,
   vaultMaxFiles: 0,
   vaultMaxBytes: 0,
   trashDays: 30,
@@ -140,6 +143,7 @@ const DEFAULT_SETTINGS: SyncSettings = {
   lastSyncAt: null,
   lastSyncSummary: "",
   syncLog: [],
+  pendingPreview: false,
   gitignorePrompted: false,
   changeCursor: null,
   index: {},
@@ -160,6 +164,11 @@ export default class InkwellPlugin extends Plugin {
   private syncEpoch = 0;
   private syncAbort: AbortController | null = null;
   private cancelRequested = false;
+  private edits = new EditQueue();
+  private editTimer?: number;
+  private flushingEdit = false;
+  private lastEditor?: string;
+  private reconnect = false;
   private pending = false;
   private pendingPull = false;
   private loginToken = 0;
@@ -226,17 +235,25 @@ export default class InkwellPlugin extends Plugin {
       },
     });
 
+    this.addCommand({ id:"preview-sync", name:t("previewSync"), callback:()=>void this.previewSync() });
+    this.addCommand({ id:"time-machine", name:t("timeMachine"), callback:()=>void openTimeMachine(this) });
+    this.addCommand({ id:"duplicates", name:t("duplicates"), callback:()=>void openDuplicates(this) });
+
     const bump = (changed: { path: string }) => {
       this.verifiedFiles.delete(changed.path);
-      const file = this.app.workspace.getActiveFile();
-      if (file) this.dirtyPaths.delete(file.path);
+      this.dirtyPaths.delete(changed.path);
+      if (this.edits.written(changed.path)) this.armEdits();
       this.refreshLiveStatus();
     };
     this.registerEvent(this.app.vault.on("create", bump));
     this.registerEvent(this.app.vault.on("modify", bump));
-    this.registerEvent(this.app.vault.on("delete", bump));
+    this.registerEvent(this.app.vault.on("delete", file => { this.edits.forget(file.path); bump(file); }));
     this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
       this.verifiedFiles.delete(oldPath);
+      if (file instanceof TFile && isPathSyncSelected(this, file.path)) this.edits.rename(oldPath, file.path);
+      else this.edits.forget(oldPath);
+      if (this.lastEditor === oldPath) this.lastEditor = file.path;
+      this.armEdits();
       this.verifiedFiles.delete(file.path);
       if (file instanceof TFile) {
         for (const entry of Object.values(this.settings.index)) {
@@ -253,12 +270,38 @@ export default class InkwellPlugin extends Plugin {
       }
       this.refreshLiveStatus();
     }));
-    this.registerEvent(this.app.workspace.on("file-open", () => this.refreshLiveStatus()));
-    this.registerEvent(this.app.workspace.on("editor-change", () => {
-      const file = this.app.workspace.getActiveFile();
-      if (file && isSyncablePath(file.path, this.settings.obsidianConfig)) this.dirtyPaths.add(file.path);
+    this.registerEvent(this.app.workspace.on("file-open", file => {
+      if (this.lastEditor && this.lastEditor !== file?.path) this.edits.leave(this.lastEditor);
+      this.lastEditor = file?.path;
+      this.edits.touch();
+      this.armEdits();
       this.refreshLiveStatus();
     }));
+    this.registerEvent(this.app.workspace.on("editor-change", (editor, info) => {
+      const file = info.file;
+      if (!file || !isPathSyncSelected(this, file.path)) return;
+      this.lastEditor = file.path;
+      if (this.settings.autoSync && hasActiveBinding(this.settings)) {
+        this.edits.edit(file.path, Date.now(), info instanceof MarkdownView ? async () => {
+          // Obsidian can reuse a leaf for a different file before file-open.
+          // In that case wait for the original file's vault write signal.
+          if (info.file !== file || info.editor !== editor) return false;
+          await info.save();
+          return true;
+        } : undefined);
+        this.armEdits();
+      }
+      if (!this.dirtyPaths.has(file.path)) {
+        this.dirtyPaths.add(file.path);
+        this.refreshLiveStatus();
+      }
+    }));
+    this.registerDomEvent(window, "online", () => {
+      if (!this.settings.autoSync) return;
+      this.edits.touch();
+      this.reconnect = true;
+      if (!this.syncing) this.followQueued();
+    });
     this.registerInterval(window.setInterval(() => this.decorateExplorer(), 1500));
     this.app.workspace.onLayoutReady(() => this.decorateExplorer());
     this.registerDomEvent(this.app.workspace.containerEl, "pointerover", (event) => {
@@ -289,6 +332,9 @@ export default class InkwellPlugin extends Plugin {
     this.register(() => {
       this.loginToken++;
       this.stopTimer?.();
+      this.edits.clear();
+      window.clearTimeout(this.editTimer);
+      this.cancelSync();
     });
     this.reschedule();
     this.spreadPlugin();
@@ -417,6 +463,10 @@ export default class InkwellPlugin extends Plugin {
     } catch (error) {
       console.warn("Could not install the plugin into other vaults", error);
     }
+  }
+
+  openSyncRules(): void {
+    new SyncSettingsModal(this.app, this, () => this.refreshLiveStatus()).open();
   }
 
   openSettings(): void {
@@ -595,6 +645,7 @@ export default class InkwellPlugin extends Plugin {
     this.cancelSync();
     const switched = this.settings.boundVaultId !== vaultId || this.settings.boundAccountId !== this.settings.accountId;
     if (switched || this.settings.encryptNotes !== encrypted) this.clearFileIndex();
+    if (switched) this.settings.pendingPreview = true;
     this.settings.boundVault = name;
     this.settings.boundVaultId = vaultId;
     this.settings.boundAccountId = this.settings.accountId;
@@ -653,7 +704,39 @@ export default class InkwellPlugin extends Plugin {
     return token === this.loginToken;
   }
 
+  isEditingPath(path: string) { return this.edits.editing(path); }
+  isUnsavedPath(path: string) { return this.edits.unsaved(path); }
+
+  private canSyncEdit(): boolean {
+    return this.settings.autoSync && !this.settings.pendingPreview && !this.syncing &&
+      navigator.onLine !== false && hasActiveBinding(this.settings);
+  }
+
+  private armEdits(): void {
+    window.clearTimeout(this.editTimer);
+    if (this.flushingEdit || !this.canSyncEdit()) return;
+    const task = this.edits.next();
+    if (task) this.editTimer = window.setTimeout(() => void this.flushEdit(task.path), task.wait);
+  }
+
+  private async flushEdit(path: string) {
+    if (this.flushingEdit || !this.canSyncEdit()) return;
+    this.flushingEdit = true;
+    try {
+      await this.edits.prepare(path);
+      // While saving, the user can keep typing, switch bindings or go offline.
+      if (this.canSyncEdit() && this.edits.take(path)) await this.runBoundSync(false, "sync", path);
+    } catch (error) {
+      console.warn("[inkwell] Could not flush the pending editor change", error);
+    } finally {
+      this.flushingEdit = false;
+      this.armEdits();
+    }
+  }
+
   reschedule(): void {
+    if (!this.settings.autoSync) this.edits.clear();
+    this.armEdits();
     this.stopTimer?.();
     this.armAutoTimer();
   }
@@ -671,7 +754,7 @@ export default class InkwellPlugin extends Plugin {
         if (this.stopTimer !== cancel) return;
         this.armAutoTimer();
       });
-    }, wait * 1000);
+    }, this.edits.interval(wait));
     cancel = () => window.clearTimeout(timer);
     this.stopTimer = cancel;
   }
@@ -739,7 +822,7 @@ export default class InkwellPlugin extends Plugin {
     this.syncEpoch += 1;
     this.syncAbort = new AbortController();
     this.cancelRequested = false;
-    return { id: this.syncEpoch, signal: this.syncAbort.signal };
+    return { id: this.syncEpoch, signal: this.syncAbort.signal, files: [] };
   }
 
   private endSyncRun(run: SyncRun): void {
@@ -889,7 +972,7 @@ export default class InkwellPlugin extends Plugin {
       }
     }
     const pullFirst = statusBarActivatesPull(this.settings.syncMode, this.settings.pendingPullCount);
-    this.statusBar.setText(formatLiveStatus({
+    this.statusBar.setText(this.settings.pendingPreview && hasActiveBinding(this.settings) ? t("reviewPending") : formatLiveStatus({
       pendingPull: pullFirst ? t("pendingPull", { n: this.settings.pendingPullCount }) : "",
       pending: t("pending", { n: pending }),
       synced: t("synced", { n: synced }),
@@ -904,6 +987,9 @@ export default class InkwellPlugin extends Plugin {
   }
 
   clearFileIndex(): void {
+    window.clearTimeout(this.editTimer);
+    this.edits.clear();
+    this.verifiedFiles.clear();
     this.settings.index = {};
     this.settings.changeCursor = null;
     this.settings.pendingPullCount = 0;
@@ -915,6 +1001,11 @@ export default class InkwellPlugin extends Plugin {
     return entry.mtime !== mtime || entry.size !== size;
   }
 
+  async previewSync(): Promise<boolean> {
+    if (this.syncing) { new Notice(t("syncing")); return false; }
+    return this.runBoundSync(true, "sync", undefined, true);
+  }
+
   async syncNow(manual: boolean): Promise<boolean> {
     return this.runBoundSync(manual, "sync");
   }
@@ -923,7 +1014,8 @@ export default class InkwellPlugin extends Plugin {
     return this.runBoundSync(manual, "pull");
   }
 
-  private async runBoundSync(manual: boolean, intent: "sync" | "pull"): Promise<boolean> {
+  private async runBoundSync(manual: boolean, intent: "sync" | "pull", targetPath?: string, preview = false): Promise<boolean> {
+    if (!manual && (this.settings.pendingPreview || !this.settings.autoSync || navigator.onLine === false)) return false;
     if (this.syncing) {
       if (manual) {
         this.pending = true;
@@ -955,16 +1047,19 @@ export default class InkwellPlugin extends Plugin {
     this.onSyncMeta?.();
     this.syncing = true;
     const run = this.beginSyncRun();
+    run.targetPath = targetPath;
+    run.preview = preview || this.settings.pendingPreview;
     this.setStatus(intent === "pull" ? t("pullingNow") : t("syncingNow"));
     const pass = intent === "pull" ? passForPull(this.settings.syncMode) : passForSync(this.settings.syncMode);
     const pendingBefore = this.settings.pendingPullCount;
     const record = (result: SyncRecord["result"], summary = "") => {
       this.settings.syncLog = prependSyncRecord(this.settings.syncLog, {
-        startedAt, durationMs: Math.max(0, Date.now() - startedAt), vault, manual, pass, result, summary,
+        startedAt, durationMs: Math.max(0, Date.now() - startedAt), vault, manual, pass, result, summary, files: run.files,
       });
     };
     try {
       const summary = await pushVault(this, manual ? "manual" : "auto", pass, run);
+      if (run.preview && !this.isRunCancelled(run)) this.settings.pendingPreview = false;
       // Persist the completed run with its index in the same settings write.
       const previous = this.settings.syncLog;
       record("success", summary);
@@ -988,6 +1083,7 @@ export default class InkwellPlugin extends Plugin {
       return true;
     } catch (error) {
       const cancelled = error instanceof SyncCancelledError || this.isRunCancelled(run);
+      if (error instanceof UnsafeSyncError && !cancelled) this.settings.pendingPreview = true;
       // Do not persist raw request errors (they can include signed URLs).
       record(cancelled ? "cancelled" : "failed");
       await this.saveSettings().catch(() => console.warn("Could not save sync history"));
@@ -1032,10 +1128,14 @@ export default class InkwellPlugin extends Plugin {
   private followQueued(): void {
     const pull = this.pendingPull;
     this.pendingPull = false;
-    if (!this.pending) return;
-    this.pending = false;
-    if (pull) void this.pullNow(false);
-    else void this.syncNow(false);
+    if (this.pending) {
+      this.pending = false;
+      if (pull) void this.pullNow(true);
+      else void this.syncNow(true);
+    } else if (this.reconnect) {
+      this.reconnect = false;
+      void this.syncNow(false).finally(() => this.armEdits());
+    } else this.armEdits();
   }
 
   confirmRestore(): void {

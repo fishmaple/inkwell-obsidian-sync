@@ -1,3 +1,4 @@
+import { openTimeMachine, openDuplicates } from "./time-machine";
 import { countFiles } from "../shared/src/counts";
 import { Modal, Notice, PluginSettingTab, Setting, setIcon, type App } from "obsidian";
 import { randomSecret } from "../shared/src/codec";
@@ -207,6 +208,13 @@ export class InkwellSettingTab extends PluginSettingTab {
         new SyncLogModal(this.app, this.plugin).open();
       }));
 
+    new Setting(containerEl)
+      .setName(t("timeMachine"))
+      .addButton(button => button.setButtonText(t("timeMachine")).onClick(() => void openTimeMachine(this.plugin)))
+      .addButton(button => button.setButtonText(t("duplicates")).onClick(() => void openDuplicates(this.plugin)));
+    new Setting(containerEl)
+      .setName(t("previewSync")).setDesc(this.plugin.settings.pendingPreview ? t("reviewPending") : t("previewHint"))
+      .addButton(button => button.setButtonText(t("previewSync")).onClick(() => void this.plugin.previewSync()));
     containerEl.createEl("h3", { text: t("syncBehavior") });
 
     new Setting(containerEl)
@@ -598,6 +606,19 @@ class SyncLogModal extends Modal {
         entry.manual ? t("logManual") : t("logAuto"), mode, formatDuration(entry.durationMs),
       ].join(" · ") });
       row.createDiv({ text: entry.summary || entry.vault });
+      if (entry.files?.length) {
+        const details = row.createEl("details");
+        details.createEl("summary", { text: t("fileChanges") + " · " + entry.files.length });
+        const actions = ["upload","download","delete-local","delete-remote","merge","conflict","failed","skip"];
+        const names = t("logActions").split(",");
+        details.ontoggle = () => {
+          if (!details.open || details.childElementCount > 1) return;
+          for (const file of entry.files ?? []) {
+            details.createDiv({ cls:"inkwell-status-line", text:
+              [names[actions.indexOf(file.action)] ?? file.action, file.path, formatBytes(file.bytes)].join(" · ") });
+          }
+        };
+      }
     }
   }
 
@@ -800,7 +821,7 @@ class AdvancedSettingsModal extends Modal {
   }
 }
 
-class SyncSettingsModal extends Modal {
+export class SyncSettingsModal extends Modal {
   private selected = new Set<string>();
   private includeOther = true;
   private custom: string[] = [];
@@ -1174,6 +1195,7 @@ class VaultManageModal extends Modal {
   private async rebind(vault: VaultStat): Promise<void> {
     await this.plugin.bindVault(vault.name, vault.encrypted, vault.id);
     new Notice(t("rebindDone", { name: vault.name }));
+    void this.plugin.previewSync();
     this.close();
     this.done();
   }

@@ -3,3 +3,5 @@ main.js
 main.js.map
 *.log
 .DS_Store
+
+dist/

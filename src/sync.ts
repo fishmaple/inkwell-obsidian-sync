@@ -1,3 +1,5 @@
+import { LARGE_TRANSFER, canDelta, cleanMerge, indexPaths, logFile, safetyReasons, transferGroups } from "./sync-plan";
+import { confirmPlan, type PreviewRow } from "./preview";
 import { Bases, envelope } from "./cumulative";
 import type { SyncPolicy, DeltaHead } from "../shared/src/protocol";
 import { FileSystemAdapter, Modal, Notice, TFile, type App, type Vault } from "obsidian";
@@ -5,7 +7,7 @@ import { bytesToBase64, randomBytes } from "../shared/src/codec";
 import { contentMac, deriveKeys, fileIdForPath, openBytes, plainFileId, plainMac, sealBytes } from "../shared/src/crypto";
 import { clampAutoVersionLimit, planHistoryKind, type SyncTrigger } from "../shared/src/history";
 import { bodyAad, diffBytes, patchAad } from "../shared/src/patch";
-import { MIN_SECRET_LENGTH, remoteRev, type ChangeEntry, type Encoding, type PayloadCipher, type PutResult, type RemoteFile, type VaultStat } from "../shared/src/protocol";
+import { MIN_SECRET_LENGTH, remoteRev, type ChangeEntry, type DownloadUrl, type LiveDelta, type Encoding, type PayloadCipher, type PutResult, type RemoteFile, type VaultStat } from "../shared/src/protocol";
 import { decideSyncAction } from "../shared/src/reconcile";
 import {
   checkpointCountsMatter,
@@ -15,8 +17,8 @@ import {
   rememberCheckpointRetry,
   type CheckpointFlushCounts,
 } from "./checkpoint-retry";
-import { includeCheckpoint, SyncClient, SyncConflictError, fetchBootstrap, fetchHealth, openExternal, resolveSyncHost, sha256Hex, type BatchUploadRequest } from "./client";
-import { throwIfCancelled, type SyncRun } from "./cancel";
+import { includeCheckpoint, SessionExpiredError, SyncClient, SyncConflictError, fetchBootstrap, fetchHealth, openExternal, resolveSyncHost, sha256Hex, type BatchUploadRequest } from "./client";
+import { SyncCancelledError, UnsafeSyncError, throwIfCancelled, type SyncRun } from "./cancel";
 import { askConflict, type ConflictChoice, type ConflictView } from "./conflict";
 import { excludedPath } from "./exclude";
 import { clampMaxFileBytes } from "./limits";
@@ -60,6 +62,9 @@ export function isSyncablePath(
   return normalized.split("/").every((part) => part && !BLOCKED.has(part));
 }
 
+// Invalidate the entire plan on stale metadata, even for isolated large transfers.
+class StalePlanError extends Error {}
+
 interface LocalFile {
   path: string;
   mtime: number;
@@ -71,16 +76,21 @@ interface LocalFile {
 
 /**
  * `Vault.getFiles()` omits the config folder, so the selected Obsidian
- * settings are enumerated through the adapter. Only known small config files
- * are collected; plugin code and caches never enter the sync set.
+ * settings are enumerated through the adapter only for full passes.
  */
-async function collectLocalFiles(plugin: InkwellPlugin): Promise<LocalFile[]> {
+async function collectLocalFiles(plugin: InkwellPlugin, target?:string, excluded?:string[]): Promise<LocalFile[]> {
   const vault = plugin.app.vault;
   const configDir = vault.configDir || ".obsidian";
   const settings = plugin.settings.obsidianConfig;
   const patterns = plugin.settings.excludePatterns ?? [];
-  const files: LocalFile[] = vault.getFiles()
-    .filter((file) => shouldSync(plugin, file.path))
+  const active = target ? vault.getAbstractFileByPath(target) : null;
+  const source = target ? (active instanceof TFile ? [active] : []) : vault.getFiles();
+  const files: LocalFile[] = source
+    .filter((file) => {
+      const enabled=shouldSync(plugin,file.path);
+      if (!enabled) excluded?.push(file.path);
+      return enabled;
+    })
     .map((file) => ({
       path: file.path,
       mtime: file.stat.mtime,
@@ -89,6 +99,7 @@ async function collectLocalFiles(plugin: InkwellPlugin): Promise<LocalFile[]> {
       inline: false,
       readBinary: () => vault.readBinary(file),
     }));
+  if (target) return files;
   const seenPaths = new Set(files.map((file) => file.path));
 
   const add = async (path: string): Promise<void> => {
@@ -130,8 +141,11 @@ async function collectLocalFiles(plugin: InkwellPlugin): Promise<LocalFile[]> {
   } catch {
     // No config folder yet, or the adapter cannot see it.
   }
-  await walk(`${configDir}/themes`);
-  await walk(`${configDir}/snippets`);
+  if (settings.themes) {
+    await walk(`${configDir}/themes`);
+    await walk(`${configDir}/snippets`);
+  }
+  if (!settings.thirdPartyPlugins) return files;
   try {
     const plugins = await vault.adapter.list(`${configDir}/plugins`);
     for (const folder of plugins.folders) {
@@ -147,11 +161,7 @@ async function collectLocalFiles(plugin: InkwellPlugin): Promise<LocalFile[]> {
 async function localFileExists(plugin: InkwellPlugin, path: string): Promise<boolean> {
   const configDir = plugin.app.vault.configDir || ".obsidian";
   if (isConfigDirPath(path, configDir)) {
-    try {
-      return await plugin.app.vault.adapter.exists(path);
-    } catch {
-      return false;
-    }
+    return plugin.app.vault.adapter.exists(path);
   }
   return plugin.app.vault.getAbstractFileByPath(path) instanceof TFile;
 }
@@ -159,14 +169,10 @@ async function localFileExists(plugin: InkwellPlugin, path: string): Promise<boo
 async function readLocalFile(plugin: InkwellPlugin, path: string): Promise<{ plain: Uint8Array; mtime: number; size: number } | null> {
   const configDir = plugin.app.vault.configDir || ".obsidian";
   if (isConfigDirPath(path, configDir)) {
-    try {
-      const stat = await plugin.app.vault.adapter.stat(path);
-      if (!stat) return null;
-      const plain = new Uint8Array(await plugin.app.vault.adapter.readBinary(path));
-      return { plain, mtime: stat.mtime, size: plain.byteLength };
-    } catch {
-      return null;
-    }
+    const stat = await plugin.app.vault.adapter.stat(path);
+    if (!stat) return null;
+    const plain = new Uint8Array(await plugin.app.vault.adapter.readBinary(path));
+    return { plain, mtime: stat.mtime, size: plain.byteLength };
   }
   const file = plugin.app.vault.getAbstractFileByPath(path);
   if (!(file instanceof TFile)) return null;
@@ -230,11 +236,16 @@ interface CheckpointRun {
 
 let activeCheckpointRun: CheckpointRun | null = null;
 
-export async function pushVault(plugin: InkwellPlugin, trigger: "auto" | "manual", pass: SyncPass = "both", run?: SyncRun): Promise<string> {
+export async function pushVault(
+  plugin: InkwellPlugin,
+  trigger: "auto" | "manual",
+  pass: SyncPass = "both",
+  run?: SyncRun,
+): Promise<string> {
   const ready = await openBoundClient(plugin, trigger);
   activeCheckpointRun = { plugin, counts: emptyCheckpointCounts(), tried: new Set() };
   try {
-  return await runVaultSync(plugin, ready, pass, run);
+    return await runVaultSync(plugin, ready, pass, run);
   } finally {
     activeCheckpointRun = null;
   }
@@ -242,23 +253,43 @@ export async function pushVault(plugin: InkwellPlugin, trigger: "auto" | "manual
 
 async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: SyncPass, run?: SyncRun): Promise<string> {
   throwIfCancelled(run);
-  await ready.client.putPolicy({
-    trashDays: plugin.settings.trashDays,
-    trashMaxFiles: plugin.settings.trashMaxFiles,
-    vaultId: ready.vaultId,
-    maxFiles: plugin.settings.vaultMaxFiles,
-    maxBytes: plugin.settings.vaultMaxBytes,
-  });
+  const target = run?.targetPath;
+  const automatic = ready.syncTrigger === "auto";
+  const editing = (path: string) => (automatic ? plugin.isEditingPath(path) : plugin.isUnsavedPath?.(path));
+  const excluded = run?.preview ? ([] as string[]) : undefined;
+  const files = await collectLocalFiles(plugin, target, excluded);
+  if (target && (!files.length || editing(target))) return plugin.settings.lastSyncSummary;
+  const index = { ...plugin.settings.index };
+  const ids = indexPaths(index);
+  const stats = new Map(files.map((file) => [file.path, file]));
+  const changed = (path: string) => new StalePlanError(t("planLocalChanged", { path }));
+  const assertCurrent = async (path: string) => {
+    throwIfCancelled(run);
+    const previous = stats.get(path);
+    if (!previous || previous.path !== path || editing(path) || !shouldSync(plugin, path)) throw changed(path);
+    const entry = plugin.app.vault.getAbstractFileByPath(path);
+    const stat = previous.config
+      ? await plugin.app.vault.adapter.stat(path)
+      : entry instanceof TFile
+        ? entry.stat
+        : null;
+    if (!stat || stat.mtime !== previous.mtime || stat.size !== previous.size) throw changed(path);
+  };
+  const idFor = (path: string) =>
+    ids.get(path) ??
+    (ready.keys ? fileIdForPath(ready.keys.idKey, path, ready.vaultName) : plainFileId(ready.vaultName, path));
+  const targetId = target ? await idFor(target) : undefined;
   const encoding: Encoding = plugin.settings.encryptNotes ? "e2ee" : "plain";
-  if (encoding === "plain") {
+  if (!target && encoding === "plain") {
     const boot = await fetchBootstrap(ready.host, plugin.settings.accessToken);
     if (boot.requireEncryption) throw new Error(t("serverEncrypt"));
   }
-  const files = await collectLocalFiles(plugin);
   throwIfCancelled(run);
   const policy = ready.bases.policy;
-  const [loaded, state] = await Promise.all([loadRemote(plugin, ready),
-    policy ? ready.client.deltaHeads(ready.vaultId) : undefined]);
+  const [loaded, state] = await Promise.all([
+    loadRemote(plugin, ready, targetId),
+    policy ? ready.client.deltaHeads(ready.vaultId, targetId) : undefined,
+  ]);
   if (state) {
     ready.heads = state.heads;
     ready.clockOffset = state.now - Date.now();
@@ -266,71 +297,173 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   throwIfCancelled(run);
   const remote = loaded.remote;
   const seen = new Set<string>();
-  const index = { ...plugin.settings.index };
-  const conflicts: PendingConflict[] = [];
+  const before = new Map<string, string>();
+  const skip = (path: string, size: number) => {
+    logFile(run?.files, "skip", path, size);
+    skippedLarge.push(path);
+    deferCursor = true;
+  };
   let uploaded = 0;
   let downloaded = 0;
   let unchanged = 0;
   let removed = 0;
   let pendingPull = 0;
-  let deferCursor = false;
+  let deferCursor = !!target;
   const skippedLarge: string[] = [];
   const remoteDeletes: string[] = [];
   const downloads: { file: RemoteFile; countMiss: boolean }[] = [];
-  const uploads: Parameters<typeof uploadTracked>[3][] = [];
-  const conflictJobs: Parameters<typeof pendingConflict>[1][] = [];
-  const total = files.length + remote.size;
+  const uploads: Omit<Parameters<typeof uploadTracked>[3], "plain">[] = [];
+  const conflictJobs: Omit<Parameters<typeof pendingConflict>[1], "localBytes">[] = [];
+  const localDeletes: { fileId: string; path: string; mac: string; size: number }[] = [];
+  const previews: PreviewRow[] = [];
+  const destinations = new Map<string, string>();
+  const limit = fileLimit(plugin);
+  let total = 0;
   let uploadProgress = 0;
   const progressCounts = () => downloaded + unchanged + removed + uploadProgress;
+  // A path-only revision has the same body fingerprint. Resolve just the
+  // changed path metadata in batches before advancing any of those baselines.
+  const revisions = Array.from(remote.values()).filter((item) => {
+    const old = index[item.fileId];
+    return (
+      old &&
+      !old.pathDirty &&
+      old.contentMac === item.contentMac &&
+      old.rev !== remoteRev(item) &&
+      stats.has(old.path) &&
+      !editing(old.path) &&
+      item.size <= limit
+    );
+  });
+  for (const group of chunk(revisions, Math.min(100, ready.batchSize))) {
+    throwIfCancelled(run);
+    const page = await ready.client.urlList(ready.vaultId, { downloads: group.map((item) => item.fileId) });
+    const byId = new Map(page.downloads.map((item) => [item.fileId, item]));
+    for (const file of group) {
+      const item = byId.get(file.fileId);
+      if (!item || item.rev !== file.rev || item.contentMac !== file.contentMac)
+        throw new StalePlanError(t("planRemoteChanged"));
+      const path = await storedPath(plugin, ready, item);
+      if (path !== index[file.fileId].path) destinations.set(file.fileId, path);
+    }
+  }
 
   for (const file of files) {
     throwIfCancelled(run);
-    const fileId = indexedFileId(index, file.path) ?? (ready.keys
-      ? await fileIdForPath(ready.keys.idKey, file.path, ready.vaultName)
-      : await plainFileId(ready.vaultName, file.path));
+    const fileId = await idFor(file.path);
     seen.add(fileId);
+    if (editing(file.path)) {
+      deferCursor = true;
+      continue;
+    }
+    if (file.size > limit) {
+      skip(file.path, file.size);
+      continue;
+    }
     const cached = index[fileId];
     const remoteFile = remote.get(fileId) ?? null;
+    // New attachments need no comparison. Read the body only after the
+    // preview has been accepted and smaller transfers have finished.
+    if (!cached && !remoteFile && file.size >= LARGE_TRANSFER && !canDelta(file.path)) {
+      if (planDisposition(pass, "upload") === "run")
+        uploads.push({
+          fileId,
+          path: file.path,
+          mac: "",
+          encoding,
+          mtime: file.mtime,
+          size: file.size,
+          parentRev: null,
+          base: null,
+          remote: null,
+          inline: file.inline,
+        });
+      continue;
+    }
     const head = ready.heads[fileId];
-    const due = !!(policy && head && (Date.now() + ready.clockOffset - head.startedAt >= policy.deltaAgeMs ||
-      head.bytes >= policy.deltaBytes || head.edits >= policy.deltaEdits || file.size > policy.snapshotBytes));
+    const due = !!(
+      policy &&
+      head &&
+      (Date.now() + ready.clockOffset - head.startedAt >= policy.deltaAgeMs ||
+        head.bytes >= policy.deltaBytes ||
+        head.edits >= policy.deltaEdits ||
+        file.size > policy.snapshotBytes)
+    );
     const verified = plugin.verifiedFiles.get(file.path);
-    if (policy && ready.syncTrigger === "auto" && !file.config && !due && verified && cached && remoteFile &&
-        cached.path === file.path && !cached.pathDirty && cached.encoding === encoding && remoteFile.encoding === encoding &&
-        remoteFile.contentMac === cached.contentMac && verified.mac === cached.contentMac && cached.rev === remoteRev(remoteFile) &&
-        file.size === verified.size && file.mtime === verified.mtime && Date.now() - verified.at < policy.verifyMs) {
+    if (
+      policy &&
+      automatic &&
+      !due &&
+      verified &&
+      cached &&
+      remoteFile &&
+      cached.path === file.path &&
+      !cached.pathDirty &&
+      cached.encoding === encoding &&
+      remoteFile.encoding === encoding &&
+      remoteFile.contentMac === cached.contentMac &&
+      verified.mac === cached.contentMac &&
+      cached.rev === remoteRev(remoteFile) &&
+      file.size === verified.size &&
+      file.mtime === verified.mtime &&
+      Date.now() - verified.at < policy.verifyMs
+    ) {
       unchanged++;
       continue;
     }
+    await assertCurrent(file.path);
     const mark = { mac: "", at: Date.now(), size: file.size, mtime: file.mtime };
     // Events during the asynchronous read remove the marker before it becomes usable.
-    if (!file.config && policy) plugin.verifiedFiles.set(file.path, mark);
+    if (policy) plugin.verifiedFiles.set(file.path, mark);
     const plain = new Uint8Array(await file.readBinary());
     const mac = await fingerprint(ready, plain);
+    if (plain.byteLength !== file.size) throw changed(file.path);
     mark.mac = mac;
+    if (editing(file.path)) {
+      deferCursor = true;
+      continue;
+    }
+    before.set(fileId, mac);
     const action = decideSyncAction({
       local: { contentMac: mac, encoding },
       remote: remoteSide(remoteFile),
       base: baseOf(cached),
     });
     const pathDirty = cached?.path === file.path && cached.pathDirty === true;
+    if (action.type === "unchanged" && remoteFile && destinations.has(fileId)) {
+      const path = destinations.get(fileId)!;
+      if (!shouldSync(plugin, path)) {
+        deferCursor = true;
+        excluded?.push(path);
+      } else if (planDisposition(pass, "download") === "pending-pull") pendingPull++;
+      else downloads.push({ file: remoteFile, countMiss: true });
+      continue;
+    }
     if (action.type === "unchanged" && !pathDirty && !due) {
-      if (!head) await ready.bases.save(fileId, mac, plain);
-      index[fileId] = syncedEntry(file.path, file.mtime, file.size, mac, encoding, remoteRev(remoteFile ?? {}) || cached?.rev);
+      if (!head && canDelta(file.path)) await ready.bases.save(fileId, mac, plain);
+      index[fileId] = syncedEntry(
+        file.path,
+        file.mtime,
+        file.size,
+        mac,
+        encoding,
+        remoteRev(remoteFile ?? {}) || cached?.rev,
+      );
       unchanged++;
       continue;
     }
     if (action.type === "delete-local") {
-      await deleteLocalPath(plugin, file.path);
-      delete index[fileId];
-      removed++;
-      plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
+      if (target) {
+        deferCursor = true;
+        continue;
+      }
+      localDeletes.push({ fileId, path: file.path, size: file.size, mac });
       continue;
     }
     if (action.type === "download") {
       if (!remoteFile) continue;
       if (remoteFile.size > fileLimit(plugin)) {
-        skippedLarge.push(file.path);
+        skip(file.path, file.size);
         continue;
       }
       if (planDisposition(pass, "download") === "pending-pull") {
@@ -342,19 +475,18 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     }
     if (action.type === "upload" || (action.type === "unchanged" && (pathDirty || due))) {
       if (plain.byteLength > fileLimit(plugin)) {
-        skippedLarge.push(file.path);
+        skip(file.path, file.size);
         continue;
       }
       if (planDisposition(pass, "upload") === "skip") continue;
       uploads.push({
         fileId,
         path: file.path,
-        plain,
         mac,
         encoding,
         mtime: file.mtime,
         size: file.size,
-        parentRev: action.type === "upload" ? action.parentRev : (remoteRev(remoteFile ?? {}) || cached?.rev || null),
+        parentRev: action.type === "upload" ? action.parentRev : remoteRev(remoteFile ?? {}) || cached?.rev || null,
         base: cached ?? null,
         remote: remoteFile,
         renamed: pathDirty,
@@ -364,7 +496,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     }
     if (action.type === "conflict") {
       if (plain.byteLength > fileLimit(plugin) || (remoteFile && remoteFile.size > fileLimit(plugin))) {
-        skippedLarge.push(file.path);
+        skip(file.path, file.size);
         continue;
       }
       // Settings are not prose, so there is nothing useful to merge or ask
@@ -378,7 +510,6 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
             uploads.push({
               fileId,
               path: file.path,
-              plain,
               mac,
               encoding,
               mtime: file.mtime,
@@ -404,7 +535,6 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
         fileId,
         path: file.path,
         kind: action.kind === "local-deleted" ? "content" : action.kind,
-        localBytes: plain,
         remote: remoteFile,
         base: cached ?? null,
         encoding,
@@ -413,231 +543,514 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     }
   }
 
-  for (const [fileId, cached] of Object.entries(index)) {
-    throwIfCancelled(run);
-    if (seen.has(fileId) || !shouldSync(plugin, cached.path)) continue;
-    if (await localFileExists(plugin, cached.path)) continue;
-    const remoteFile = remote.get(fileId) ?? null;
-    const action = decideSyncAction({
-      local: null,
-      remote: remoteSide(remoteFile),
-      base: baseOf(cached),
-    });
-    if (action.type === "unchanged" || action.type === "delete-local") {
-      delete index[fileId];
-      continue;
+  if (!target)
+    for (const [fileId, cached] of Object.entries(index)) {
+      throwIfCancelled(run);
+      if (seen.has(fileId) || !shouldSync(plugin, cached.path)) continue;
+      if (editing(cached.path)) {
+        seen.add(fileId);
+        deferCursor = true;
+        continue;
+      }
+      if (await localFileExists(plugin, cached.path)) continue;
+      const remoteFile = remote.get(fileId) ?? null;
+      const action = decideSyncAction({
+        local: null,
+        remote: remoteSide(remoteFile),
+        base: baseOf(cached),
+      });
+      if (action.type === "unchanged" || action.type === "delete-local") {
+        delete index[fileId];
+        continue;
+      }
+      if (action.type === "delete-remote") {
+        remoteDeletes.push(fileId);
+        seen.add(fileId);
+        continue;
+      }
+      if (action.type === "download" && remoteFile) {
+        seen.add(fileId);
+        if (remoteFile.size > fileLimit(plugin)) {
+          skip(cached.path, cached.size);
+          continue;
+        }
+        if (planDisposition(pass, "download") === "pending-pull") {
+          pendingPull++;
+          continue;
+        }
+        downloads.push({ file: remoteFile, countMiss: true });
+        continue;
+      }
+      if (action.type === "conflict") {
+        seen.add(fileId);
+        if (remoteFile && remoteFile.size > fileLimit(plugin)) {
+          skip(cached.path, cached.size);
+          continue;
+        }
+        if (planDisposition(pass, "conflict") === "pending-pull") {
+          pendingPull++;
+          continue;
+        }
+        conflictJobs.push({
+          fileId,
+          path: cached.path,
+          kind: "local-deleted",
+          remote: remoteFile,
+          base: cached,
+          encoding,
+        });
+      }
     }
-    if (action.type === "delete-remote") {
-      remoteDeletes.push(fileId);
-      seen.add(fileId);
-      continue;
-    }
-    if (action.type === "download" && remoteFile) {
-      seen.add(fileId);
-      if (remoteFile.size > fileLimit(plugin)) {
-        skippedLarge.push(cached.path);
+
+  if (!target)
+    for (const remoteFile of remote.values()) {
+      throwIfCancelled(run);
+      if (seen.has(remoteFile.fileId)) continue;
+      if (remoteFile.size > limit) {
+        skip(remoteFile.fileId, remoteFile.size);
         continue;
       }
       if (planDisposition(pass, "download") === "pending-pull") {
         pendingPull++;
         continue;
       }
-      downloads.push({ file: remoteFile, countMiss: true });
-      continue;
+      downloads.push({ file: remoteFile, countMiss: false });
     }
-    if (action.type === "conflict") {
-      seen.add(fileId);
-      if (remoteFile && remoteFile.size > fileLimit(plugin)) {
-        skippedLarge.push(cached.path);
-        continue;
-      }
-      if (planDisposition(pass, "conflict") === "pending-pull") {
-        pendingPull++;
-        continue;
-      }
-      conflictJobs.push({
-        fileId,
-        path: cached.path,
-        kind: "local-deleted",
-        localBytes: null,
-        remote: remoteFile,
-        base: cached,
-        encoding,
-      });
-    }
-  }
 
-  if (remoteDeletes.length > 0) {
-    throwIfCancelled(run);
-    await ready.client.deleteObjects(ready.vaultName, remoteDeletes, files.length, false,
-      policy ? Object.fromEntries(remoteDeletes.map(id => [id, remoteRev(remote.get(id) ?? {})])) : undefined);
-    await Promise.all(remoteDeletes.map(id => ready.bases.forget(id)));
-    for (const fileId of remoteDeletes) delete index[fileId];
-    removed += remoteDeletes.length;
-  }
-
-  for (const remoteFile of remote.values()) {
-    throwIfCancelled(run);
-    if (seen.has(remoteFile.fileId)) continue;
-    if (remoteFile.size > fileLimit(plugin)) {
-      skippedLarge.push(remoteFile.fileId);
-      continue;
-    }
-    if (planDisposition(pass, "download") === "pending-pull") {
-      pendingPull++;
-      continue;
-    }
-    downloads.push({ file: remoteFile, countMiss: false });
-  }
-
-  const enqueue = createSerial();
-  const uploadConflicts: PendingConflict[] = new Array(uploads.length);
-  const fetchedConflicts: PendingConflict[] = new Array(conflictJobs.length);
-  const tasks: Array<() => Promise<void>> = [];
-  for (const item of downloads) {
-    tasks.push(async () => {
-      throwIfCancelled(run);
-      const saved = await pullRemote(plugin, ready, item.file, index, enqueue);
-      throwIfCancelled(run);
-      if (saved) downloaded++;
-      else if (item.countMiss) unchanged++;
-      plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
-    });
-  }
-  for (let i = 0; i < conflictJobs.length; i++) {
-    const input = conflictJobs[i];
-    if (!input) continue;
-    tasks.push(async () => {
-      throwIfCancelled(run);
-      fetchedConflicts[i] = await pendingConflict(ready, input);
-    });
-  }
-
+  const replacing = uploads.filter((u) => u.remote && u.remote.contentMac !== u.mac);
+  const incoming = downloads.filter((d) => before.has(d.file.fileId));
+  const reasons = safetyReasons(
+    {
+      localDeletes: localDeletes.length + conflictJobs.filter((j) => j.kind === "remote-deleted").length,
+      remoteDeletes: remoteDeletes.length + conflictJobs.filter((j) => j.kind === "local-deleted").length,
+      localCount: files.length,
+      remoteCount: remote.size,
+      overwrites:
+        replacing.length + incoming.length + conflictJobs.filter((j) => j.remote && before.has(j.fileId)).length,
+      emptied:
+        replacing.filter((u) => u.size === 0 && u.remote!.size > 0).length +
+        incoming.filter((d) => d.file.size === 0 && index[d.file.fileId]?.size > 0).length,
+    },
+    policy,
+  ).map(({ key, n }) => t(key, { n }));
+  if (reasons.length && automatic) throw new UnsafeSyncError(t("guardPaused", { reasons: reasons.join(" · ") }));
+  const preview = !!run?.preview || reasons.length > 0;
   const parallel = clampTransferParallel(plugin.settings.transferParallel);
-  const uploadEntries = uploads
-    .map((input, index) => ({ input, index }))
-    .filter((entry) => Boolean(entry.input));
-  const uploadWork = async () => {
-    let uploadError: Error | null = null;
-    for (const batch of chunk(uploadEntries, ready.batchSize)) {
+  const budget = Math.min(policy?.batchBytes ?? 8 * 1024 * 1024, 16 * 1024 * 1024);
+  if (preview) {
+    for (const item of uploads) previews.push({ action: "upload", path: item.path, size: item.size });
+    for (const item of localDeletes) previews.push({ action: "deleteLocal", path: item.path, size: item.size });
+    for (const id of remoteDeletes)
+      previews.push({ action: "deleteRemote", path: index[id].path, size: index[id].size });
+    for (const item of conflictJobs) previews.push({ action: "conflict", path: item.path, size: 0 });
+    for (const path of [...skippedLarge, ...(excluded ?? [])]) previews.push({ action: "skip", path, size: 0 });
+    // Preview resolves names via batched metadata requests only. Never fetch
+    // remote content before the user accepts the plan.
+    const ignored = new Set<string>();
+    for (const group of chunk(downloads, Math.min(100, ready.batchSize))) {
       throwIfCancelled(run);
-      console.log(`[inkwell][perf] upload batch start files=${batch.length} queued=${uploads.length} total=${total}`);
-      const prepared = await runPoolMap(batch, parallel, async (entry) => ({
-        entry,
-        prepared: await prepareUpload(ready, entry.input, () => {
+      const urls = await ready.client.urlList(ready.vaultId, { downloads: group.map((d) => d.file.fileId) });
+      const byId = new Map(urls.downloads.map((d) => [d.fileId, d]));
+      for (const { file } of group) {
+        const entry = byId.get(file.fileId);
+        if (!entry || entry.rev !== file.rev || entry.contentMac !== file.contentMac)
+          throw new StalePlanError(t("planExpired"));
+        const path = await storedPath(plugin, ready, entry);
+        const enabled = shouldSync(plugin, path);
+        if (!enabled) ignored.add(file.fileId);
+        else destinations.set(file.fileId, path);
+        previews.push({ action: enabled ? "download" : "skip", path, size: file.size });
+      }
+    }
+    if (ignored.size) {
+      deferCursor = true;
+      const kept = downloads.filter((d) => !ignored.has(d.file.fileId));
+      downloads.length = 0;
+      for (const entry of kept) downloads.push(entry);
+    }
+    if (pendingPull)
+      previews.push({
+        action: "pending",
+        path: t("planPendingCount", { n: pendingPull }),
+        size: 0,
+        count: pendingPull,
+      });
+    const decision = await confirmPlan(plugin.app, ready.vaultName, previews, unchanged, reasons, run?.signal);
+    throwIfCancelled(run);
+    if (decision === "restore") {
+      // A recovery choice never approves unrelated destructive work.
+      deferCursor = true;
+      uploads.length = downloads.length = localDeletes.length = conflictJobs.length = 0;
+      for (const id of remoteDeletes) {
+        const file = remote.get(id)!;
+        if (file.size > limit) throw new StalePlanError(t("planRestoreSize"));
+        downloads.push({ file, countMiss: true });
+      }
+      remoteDeletes.length = 0;
+    }
+    // Nothing has been applied. Reject a stale plan as a whole before the
+    // first deletion, including changes made while the preview was open.
+    for (const file of files) await assertCurrent(file.path);
+    const absent = new Set(remoteDeletes.map((id) => index[id].path));
+    for (const job of conflictJobs) if (job.kind === "local-deleted") absent.add(job.path);
+    for (const { file } of downloads) {
+      const path = destinations.get(file.fileId) ?? index[file.fileId]?.path;
+      if (!path) throw new StalePlanError(t("planPathChanged"));
+      if (!before.has(file.fileId) || path !== index[file.fileId]?.path) absent.add(path);
+    }
+    for (const path of absent) {
+      if (editing(path) || (await localFileExists(plugin, path)) || plugin.app.vault.getAbstractFileByPath(path))
+        throw changed(path);
+    }
+    if (loaded.cursor === null) throw new StalePlanError(t("planMissingCursor"));
+    const check = await ready.client.changes(ready.vaultId, loaded.cursor);
+    if (check.changes.length || check.more || check.cursor !== loaded.cursor) {
+      throw new StalePlanError(t("planVaultChanged"));
+    }
+    throwIfCancelled(run);
+    if (reasons.length) await (await import("./time-machine")).saveRestorePoint(plugin, t("planBookmark"), true);
+  }
+  throwIfCancelled(run);
+  if (!target) {
+    await ready.client.putPolicy({
+      trashDays: plugin.settings.trashDays,
+      trashMaxFiles: plugin.settings.trashMaxFiles,
+      vaultId: ready.vaultId,
+      maxFiles: plugin.settings.vaultMaxFiles,
+      maxBytes: plugin.settings.vaultMaxBytes,
+    });
+  }
+  total = unchanged + localDeletes.length + remoteDeletes.length + uploads.length + downloads.length;
+  const checkLocal = async (path: string, expected: string | null) => {
+    throwIfCancelled(run);
+    if (expected === null) {
+      if (editing(path) || (await localFileExists(plugin, path))) throw changed(path);
+      return null;
+    }
+    await assertCurrent(path);
+    const current = await readLocalFile(plugin, path);
+    if (
+      !current ||
+      current.plain.byteLength !== stats.get(path)?.size ||
+      (expected && (await fingerprint(ready, current.plain)) !== expected)
+    )
+      throw changed(path);
+    await assertCurrent(path);
+    return current;
+  };
+  for (const batch of chunk(remoteDeletes, 10000)) {
+    throwIfCancelled(run);
+    for (const id of batch) {
+      const path = index[id].path;
+      if ((await localFileExists(plugin, path)) || editing(path))
+        throw new StalePlanError(t("planReappeared", { path }));
+    }
+    throwIfCancelled(run);
+    const result = await ready.client.deleteObjects(
+      ready.vaultName,
+      batch,
+      files.length,
+      false,
+      Object.fromEntries(batch.map((id) => [id, remoteRev(remote.get(id) ?? {})])),
+      preview,
+    );
+    if (result.deleted !== batch.length) throw new StalePlanError(t("planRemoteChanged"));
+    for (const fileId of batch) {
+      const path = index[fileId].path;
+      logFile(run?.files, "delete-remote", path, index[fileId].size);
+      await ready.bases.forget(fileId);
+      delete index[fileId];
+      removed++;
+    }
+  }
+  for (const batch of chunk(localDeletes, Math.min(100, ready.batchSize))) {
+    throwIfCancelled(run);
+    const check = await ready.client.urlList(ready.vaultId, { downloads: batch.map((item) => item.fileId) });
+    const missing = new Set(check.missing);
+    if (check.downloads.length || batch.some((item) => !missing.has(item.fileId))) {
+      throw new StalePlanError(t("planDeleteChanged"));
+    }
+    for (const item of batch) {
+      throwIfCancelled(run);
+      await checkLocal(item.path, item.mac);
+      throwIfCancelled(run);
+      await deleteLocalPath(plugin, item.path);
+      logFile(run?.files, "delete-local", item.path, item.size);
+      await ready.bases.forget(item.fileId);
+      delete index[item.fileId];
+      removed++;
+    }
+  }
+  const enqueue = createSerial();
+  const downloadWork = async (batch: typeof downloads) => {
+    await runPoolMap(batch, parallel, async (item) => {
+      throwIfCancelled(run);
+      const id = item.file.fileId;
+      try {
+        const saved = await pullRemote(
+          plugin,
+          ready,
+          item.file,
+          index,
+          enqueue,
+          before.get(id),
+          async (known, path) => {
+            throwIfCancelled(run);
+            if (destinations.has(id) && destinations.get(id) !== path) throw changed(path);
+            const source = known ?? path;
+            await checkLocal(source, before.get(id) ?? null);
+            if (source !== path) await checkLocal(path, null);
+            throwIfCancelled(run);
+          },
+        );
+        if (saved) {
+          downloaded++;
+          logFile(run?.files, "download", index[id].path, item.file.size);
+        } else if (item.countMiss) unchanged++;
+        plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
+      } catch (error) {
+        logFile(run?.files, "failed", index[id]?.path ?? "", item.file.size);
+        throw error;
+      }
+    });
+  };
+  const uploadWork = async (batch: typeof uploads) => {
+    let uploadError: Error | null = null;
+    throwIfCancelled(run);
+    const prepared = await runPoolMap(batch, parallel, async (job) => {
+      const local = await checkLocal(job.path, job.mac).catch((error) => {
+        logFile(run?.files, "failed", job.path, job.size);
+        throw error;
+      });
+      if (!local) throw new StalePlanError(t("planDeleted", { path: job.path }));
+      if (!job.mac) {
+        job.mac = await fingerprint(ready, local.plain);
+        before.set(job.fileId, job.mac);
+      }
+      const input = { ...job, plain: local.plain };
+      return {
+        input,
+        prepared: await prepareUpload(ready, input, () => {
           uploadProgress++;
           plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
         }),
-      }));
-      throwIfCancelled(run);
-      const putBatchStarted = Date.now();
-      const outcomes = [];
-      let group: BatchUploadRequest[] = [];
-      let used = 0;
-      for (const { prepared: { request } } of prepared) {
-        const cost = new TextEncoder().encode(JSON.stringify(request.commit)).length + request.fileId.length + 160;
-        if (policy && group.length && used + cost > policy.batchBytes) {
-          outcomes.push(...await ready.client.putObjects(group, parallel, run?.signal));
-          group = [];
-          used = 0;
-        }
-        group.push(request);
-        used += cost;
+      };
+    });
+    throwIfCancelled(run);
+    for (const job of batch) await assertCurrent(job.path);
+    throwIfCancelled(run);
+    const putBatchStarted = Date.now();
+    const outcomes = [];
+    let group: BatchUploadRequest[] = [];
+    let used = 0;
+    for (const {
+      prepared: { request },
+    } of prepared) {
+      const cost = new TextEncoder().encode(JSON.stringify(request.commit)).length + request.fileId.length + 160;
+      if (policy && group.length && used + cost > policy.batchBytes) {
+        outcomes.push(...(await ready.client.putObjects(group, parallel, run?.signal)));
+        group = [];
+        used = 0;
       }
-      outcomes.push(...await ready.client.putObjects(group, parallel, run?.signal));
-      throwIfCancelled(run);
-      console.log(`[inkwell][perf] upload batch PUTs complete files=${batch.length} ms=${Date.now() - putBatchStarted}`);
-      const byFile = new Map(prepared.map((item) => [item.prepared.request.fileId, item]));
-      for (let outcome of outcomes) {
-        const item = byFile.get(outcome.fileId);
-        if (!item) continue;
-        const { input, index: uploadIndex } = item.entry;
-        // The age limit may have passed after the metadata check. Retry once under the same CAS.
-        if ("error" in outcome && outcome.status === 428 && item.prepared.request.commit.liveDelta) {
-          item.prepared = await prepareUpload(ready, input, () => {}, true);
-          [outcome] = await ready.client.putObjects([item.prepared.request], parallel, run?.signal);
-        }
-        if ("result" in outcome) {
-          const result = outcome.result;
-          if (!item.prepared.request.commit.liveDelta) {
-            await ready.bases.save(input.fileId, input.mac, input.plain, item.prepared.contentCipher);
-          }
-          index[input.fileId] = syncedEntry(input.path, input.mtime, input.size, input.mac, input.encoding, result.rev || input.remote?.rev);
-          uploaded++;
-          if (item.prepared.request.commit.historyKind === "delta" && result.historyKind !== "checkpoint" && result.flush?.due && result.rev > 0) {
-            const tip = {
-              rev: result.rev,
-              contentMac: result.contentMac,
-              size: result.size,
-              mtime: result.mtime,
-              encoding: result.encoding,
-            };
-            const checkpoint = await storeCheckpoint(ready, input.fileId, item.prepared.contentCipher!, tip);
-            noteCheckpoint(checkpoint, input.fileId, tip);
-          }
-        } else if ("conflict" in outcome) {
-          if (pass === "push") {
-            pendingPull++;
-          } else {
-            uploadConflicts[uploadIndex] = await pendingFromError(
-              ready,
-              input.fileId,
-              input.path,
-              input.plain,
-              input.base,
-              input.encoding,
-              outcome.conflict,
-              0,
-            );
-          }
-        } else {
-          console.warn(`[inkwell] upload failed path=${input.path}`, outcome.error);
-          uploadError ??= new Error(t("uploadFailedFile", { path: input.path, message: outcome.error.message }));
-        }
-      }
-      plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
+      group.push(request);
+      used += cost;
     }
+    outcomes.push(...(await ready.client.putObjects(group, parallel, run?.signal)));
+    throwIfCancelled(run);
+    console.log(`[inkwell][perf] upload batch PUTs complete files=${batch.length} ms=${Date.now() - putBatchStarted}`);
+    const byFile = new Map(prepared.map((item) => [item.prepared.request.fileId, item]));
+    for (let outcome of outcomes) {
+      const item = byFile.get(outcome.fileId);
+      if (!item) continue;
+      const { input } = item;
+      // The age limit may have passed after the metadata check. Retry once under the same CAS.
+      if ("error" in outcome && outcome.status === 428 && item.prepared.request.commit.liveDelta) {
+        item.prepared = await prepareUpload(ready, input, () => {}, true);
+        [outcome] = await ready.client.putObjects([item.prepared.request], parallel, run?.signal);
+      }
+      if ("result" in outcome) {
+        const result = outcome.result;
+        logFile(run?.files, "upload", input.path, input.size);
+        if (!canDelta(input.path)) {
+          await ready.bases.forget(input.fileId);
+        } else if (item.prepared.delta) {
+          await ready.bases.rememberTip(input.fileId, input.mac, input.size, item.prepared.delta);
+        } else {
+          await ready.bases.save(input.fileId, input.mac, input.plain, item.prepared.contentCipher);
+        }
+        index[input.fileId] = syncedEntry(
+          input.path,
+          input.mtime,
+          input.size,
+          input.mac,
+          input.encoding,
+          result.rev || input.remote?.rev,
+        );
+        uploaded++;
+        if (
+          item.prepared.request.commit.historyKind === "delta" &&
+          result.historyKind !== "checkpoint" &&
+          result.flush?.due &&
+          result.rev > 0
+        ) {
+          const tip = {
+            rev: result.rev,
+            contentMac: result.contentMac,
+            size: result.size,
+            mtime: result.mtime,
+            encoding: result.encoding,
+          };
+          const checkpoint = await storeCheckpoint(ready, input.fileId, item.prepared.contentCipher!, tip);
+          noteCheckpoint(checkpoint, input.fileId, tip);
+        }
+      } else if ("conflict" in outcome) {
+        if (preview) throw new StalePlanError(t("planFileChanged"));
+        if (pass === "push") {
+          pendingPull++;
+        } else {
+          conflictJobs.push({
+            fileId: input.fileId,
+            path: input.path,
+            kind: outcome.conflict.file ? "content" : "remote-deleted",
+            remote: outcome.conflict.file,
+            base: input.base,
+            encoding,
+          });
+        }
+      } else {
+        logFile(run?.files, "failed", input.path, input.size);
+        console.warn(`[inkwell] upload failed path=${input.path}`, outcome.error);
+        uploadError ??= new Error(t("uploadFailedFile", { path: input.path, message: outcome.error.message }));
+      }
+    }
+    plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
     if (uploadError) throw uploadError;
   };
-  await Promise.all([
-    runPool(tasks, parallel, (task) => task()),
-    uploadWork(),
-  ]);
-  for (const item of uploadConflicts) if (item) conflicts.push(item);
-  for (const item of fetchedConflicts) if (item) conflicts.push(item);
+
+  // All large bodies are deferred until notes have landed in both directions.
+  const queue = [
+    ...transferGroups(downloads, ready.batchSize, budget, (d) => d.file.size).map((batch) => ({
+      size: batch[batch.length - 1].file.size,
+      work: () => downloadWork(batch),
+    })),
+    ...transferGroups(uploads, ready.batchSize, budget, (u) => u.size).map((batch) => ({
+      size: batch[batch.length - 1].size,
+      work: () => uploadWork(batch),
+    })),
+  ].sort((a, b) => a.size - b.size);
+  let tailFailure: Error | undefined;
+  for (const group of queue) {
+    try {
+      await group.work();
+    } catch (error) {
+      throwIfCancelled(run);
+      if (
+        group.size < LARGE_TRANSFER ||
+        !(error instanceof Error) ||
+        error instanceof StalePlanError ||
+        error instanceof UnsafeSyncError ||
+        error instanceof SyncCancelledError ||
+        error instanceof SessionExpiredError ||
+        error instanceof SyncConflictError
+      )
+        throw error;
+      // An unavailable attachment must not starve the rest of the queue.
+      tailFailure ??= error;
+      deferCursor = true;
+    }
+  }
 
   const device = deviceLabel();
   let resolved = 0;
   let unresolved = 0;
-  for (let i = 0; i < conflicts.length; i++) {
+  for (let i = 0; i < conflictJobs.length; i++) {
+    const job = conflictJobs[i];
     throwIfCancelled(run);
-    const item = conflicts[i];
-    if (!item) continue;
-    plugin.showProgress(t("conflictTitle", { index: i + 1, total: conflicts.length }));
-    const policy = conflictPolicyForPass(normalizeSyncMode(plugin.settings.syncMode), pass, plugin.settings.conflictPolicy || "snapshot");
-    const choice = policy === "ask" ? await askConflict(plugin.app, conflictView(item, i + 1, conflicts.length)) : (autoChoice(policy, item) ?? await askConflict(plugin.app, conflictView(item, i + 1, conflicts.length)));
-    const outcome = await applyConflict(plugin, ready, index, item, choice, device, encoding);
-    if (outcome === "resolved") {
-      resolved++;
-      if (choice.action === "remote" && item.kind !== "remote-deleted") downloaded++;
-      else if (choice.action === "local" && item.kind === "local-deleted") removed++;
-      else if (choice.action === "remote" && item.kind === "remote-deleted") removed++;
-      else if (choice.action === "both") uploaded += 2;
-      else uploaded++;
-    } else if (outcome === "unresolved") unresolved++;
-    else if ((outcome.attempt ?? 0) > 1) unresolved++;
-    else conflicts.push(outcome);
+    const local = await checkLocal(job.path, before.get(job.fileId) ?? null);
+    let current: PendingConflict | null = await pendingConflict(ready, { ...job, localBytes: local?.plain ?? null });
+    while (current) {
+      const item: PendingConflict = current;
+      current = null;
+      throwIfCancelled(run);
+      plugin.showProgress(t("conflictTitle", { index: i + 1, total: conflictJobs.length }));
+      const policy = conflictPolicyForPass(
+        normalizeSyncMode(plugin.settings.syncMode),
+        pass,
+        plugin.settings.conflictPolicy || "snapshot",
+      );
+      const view = conflictView(item, i + 1, conflictJobs.length);
+      if (view.localText !== null && view.remoteText !== null && item.baseMac) {
+        view.baseText = decodeUtf8((await ready.bases.common(item.fileId, item.baseMac)) ?? null);
+      }
+      const merged = cleanMerge(view.localText, view.remoteText, view.baseText ?? null);
+      const needsReview =
+        item.kind !== "content" ||
+        !!item.attempt ||
+        policy === "ask" ||
+        (policy === "snapshot" && view.baseText != null && merged === null);
+      const choice: ConflictChoice = needsReview
+        ? await askConflict(plugin.app, view)
+        : policy === "snapshot" && merged !== null
+          ? { action: "merge", text: merged }
+          : (autoChoice(policy, item) ?? (await askConflict(plugin.app, view)));
+      throwIfCancelled(run);
+      if (choice.action !== "skip") {
+        if (item.kind === "remote-deleted" && choice.action === "remote") {
+          const check = await ready.client.urlList(ready.vaultId, { downloads: [item.fileId] });
+          if (check.downloads.length || !check.missing.includes(item.fileId))
+            throw new StalePlanError(t("planRestored"));
+        }
+        if (item.attempt) {
+          // A failed CAS must not replace text the user wrote in the meantime.
+          const now = await readLocalFile(plugin, item.path);
+          if (
+            editing(item.path) ||
+            !now ||
+            !item.localBytes ||
+            (await fingerprint(ready, now.plain)) !== (await fingerprint(ready, item.localBytes))
+          )
+            throw changed(item.path);
+        } else await checkLocal(item.path, item.localBytes ? await fingerprint(ready, item.localBytes) : null);
+        throwIfCancelled(run);
+      }
+      const outcome: "resolved" | "unresolved" | PendingConflict = await applyConflict(
+        plugin,
+        ready,
+        index,
+        item,
+        choice,
+        device,
+        encoding,
+      );
+      logFile(
+        run?.files,
+        choice.action === "merge" && outcome === "resolved" ? "merge" : "conflict",
+        item.path,
+        item.localBytes?.length ?? 0,
+      );
+      if (outcome === "resolved") {
+        resolved++;
+        if (choice.action === "remote" && item.kind !== "remote-deleted") downloaded++;
+        else if (choice.action === "local" && item.kind === "local-deleted") removed++;
+        else if (choice.action === "remote" && item.kind === "remote-deleted") removed++;
+        else if (choice.action === "both") uploaded += 2;
+        else uploaded++;
+      } else if (outcome === "unresolved") unresolved++;
+      else if ((outcome.attempt ?? 0) > 1) unresolved++;
+      else current = outcome;
+    }
   }
   if (unresolved > 0) deferCursor = true;
   if (pass === "push" && pendingPull > 0) deferCursor = true;
 
   throwIfCancelled(run);
-  await flushDueCheckpoints(plugin, ready, index);
+  if (!target) await flushDueCheckpoints(plugin, ready, index);
   throwIfCancelled(run);
 
   plugin.settings.index = index;
+  if (tailFailure) throw tailFailure;
   if (!deferCursor && loaded.cursor !== null) plugin.settings.changeCursor = loaded.cursor;
-  plugin.settings.pendingPullCount = pass === "push" ? pendingPull : pass === "pull" ? unresolved : 0;
+  if (!target) plugin.settings.pendingPullCount = pass === "push" ? pendingPull : pass === "pull" ? unresolved : 0;
   const large = skippedLarge.length ? t("large", { n: skippedLarge.length }) : "";
   const deleted = removed ? t("deleted", { n: removed }) : "";
   const resolvedNote = resolved ? t("conflictsResolved", { n: resolved }) : "";
@@ -671,7 +1084,15 @@ interface PendingConflict {
 
 type ReadyClient = Awaited<ReturnType<typeof openBoundClient>>;
 
-async function loadRemote(plugin: InkwellPlugin, ready: ReadyClient): Promise<{ remote: Map<string, RemoteFile>; cursor: number | null }> {
+async function loadRemote(plugin: InkwellPlugin, ready: ReadyClient, targetId?:string): Promise<{ remote: Map<string, RemoteFile>; cursor: number | null }> {
+  if (targetId) {
+    // One note should not replay a backlog for the whole vault. URL metadata
+    // carries the current revision and MAC without reading an object body.
+    const page=await ready.client.urlList(ready.vaultId,{downloads:[targetId]});
+    const item=page.downloads.find(d=>d.fileId===targetId);
+    if (!item && !page.missing.includes(targetId)) throw new Error("Incomplete file metadata");
+    return {remote:item?new Map([[targetId,item]]):new Map(),cursor:null};
+  }
   const saved = plugin.settings.changeCursor;
   if (typeof saved === "number" && indexReady(plugin.settings.index)) {
     try {
@@ -791,7 +1212,7 @@ async function putFile(
   const contentCipher = ready.keys
     ? await sealBytes(ready.keys.encKey, plain, bodyAad(fileId), true)
     : { v: 0 as const, raw: bytesToBase64(plain) };
-  const history = await historyUpload(ready, fileId, plain, parentRev);
+  const history = await historyUpload(ready, fileId, plain, parentRev, path);
   const result = await ready.client.putObject(fileId, {
     vault: ready.vaultName,
     vaultId: ready.vaultId,
@@ -800,6 +1221,7 @@ async function putFile(
       : { v: 0, raw: bytesToBase64(new TextEncoder().encode(path)) },
     pathMac: await fingerprint(ready, new TextEncoder().encode(path)),
     renamed,
+    skipHistory: !canDelta(path),
     contentCipher,
     contentMac: mac,
     size: plain.byteLength,
@@ -807,7 +1229,8 @@ async function putFile(
     encoding,
     parentRev,
   }, history, isInlineObsidianConfigPath(path), ready.bases.policy);
-  await ready.bases.save(fileId, mac, plain, contentCipher);
+  if (canDelta(path)) await ready.bases.save(fileId, mac, plain, contentCipher);
+  else await ready.bases.forget(fileId);
   if (history.historyKind === "delta" && result.historyKind !== "checkpoint" && result.flush?.due && result.rev > 0) {
     const tip = {
       rev: result.rev,
@@ -823,6 +1246,7 @@ async function putFile(
 }
 
 interface PreparedUpload {
+  delta?: LiveDelta;
   request: BatchUploadRequest;
   contentCipher?: PayloadCipher;
 }
@@ -834,12 +1258,12 @@ async function prepareUpload(
   forceFull = false,
 ): Promise<PreparedUpload> {
   const head = ready.heads[input.fileId];
-  const liveDelta = !forceFull && input.parentRev && !input.renamed && input.remote && input.remote.encoding === input.encoding &&
+  const liveDelta = canDelta(input.path) && !forceFull && input.parentRev && !input.renamed && input.remote && input.remote.encoding === input.encoding &&
     input.remote.contentMac === input.base?.contentMac && input.remote.contentMac !== input.mac
     ? await ready.bases.delta(input.fileId, input.remote.contentMac, input.plain, head, Date.now() + ready.clockOffset)
     : undefined;
   const contentCipher = liveDelta ? undefined : await envelope(ready.keys, input.plain, bodyAad(input.fileId));
-  const history = await historyUpload(ready, input.fileId, input.plain, input.parentRev);
+  const history = await historyUpload(ready, input.fileId, input.plain, input.parentRev, input.path);
   const content = contentCipher ? JSON.stringify(contentCipher) : "";
   const bytes = new TextEncoder().encode(content).byteLength;
   const pathCipher = ready.keys
@@ -851,6 +1275,7 @@ async function prepareUpload(
     pathCipher,
     pathMac: await fingerprint(ready, new TextEncoder().encode(input.path)),
     renamed: input.renamed === true,
+    skipHistory: !canDelta(input.path),
     liveDelta,
     compact: !!head && !liveDelta,
     parentMac: input.parentRev ? input.remote?.contentMac : undefined,
@@ -870,6 +1295,7 @@ async function prepareUpload(
   };
   return {
     contentCipher,
+    delta: liveDelta,
     request: {
       fileId: input.fileId,
       parentRev: input.parentRev,
@@ -889,9 +1315,11 @@ async function historyUpload(
   fileId: string,
   plain: Uint8Array,
   parentRev: number | null,
-): Promise<{ syncTrigger: SyncTrigger; autoLimit: number; historyKind: "delta" | "checkpoint"; patchCipher?: PayloadCipher }> {
+  path:string,
+): Promise<{ syncTrigger: SyncTrigger; autoLimit: number; historyKind?: "delta" | "checkpoint"; patchCipher?: PayloadCipher; skipHistory?:boolean }> {
   const syncTrigger = ready.syncTrigger;
   const autoLimit = ready.autoLimitFor(fileId);
+  if (!canDelta(path)) return {syncTrigger,autoLimit,skipHistory:true};
   if (ready.bases.policy || planHistoryKind({ syncTrigger, hasParent: parentRev !== null, patchBytes: parentRev === null ? null : 0 }) === "checkpoint") {
     return { syncTrigger, autoLimit, historyKind: "checkpoint" };
   }
@@ -987,7 +1415,7 @@ async function flushDueCheckpoints(
   for (const item of due.files ?? []) {
     if (activeCheckpointRun?.tried.has(item.fileId)) continue;
     const entry = index[item.fileId];
-    if (!entry || typeof entry.rev !== "number" || entry.rev < 1) {
+    if (!entry || !canDelta(entry.path) || typeof entry.rev !== "number" || entry.rev < 1) {
       noteCheckpoint("skippedDiverged", item.fileId);
       continue;
     }
@@ -1043,7 +1471,7 @@ async function retryQueuedCheckpoints(
       mtime: retry.mtime,
       encoding: retry.encoding,
     };
-    if (!(file instanceof TFile) || !entry || entry.rev !== retry.tipRev || entry.contentMac !== retry.contentMac) {
+    if (!(file instanceof TFile) || !entry || !canDelta(entry.path) || entry.rev !== retry.tipRev || entry.contentMac !== retry.contentMac) {
       noteCheckpoint("skippedDiverged", retry.fileId);
       continue;
     }
@@ -1124,16 +1552,10 @@ async function pendingConflict(
     encoding: Encoding;
   },
 ): Promise<PendingConflict> {
-  let remoteBytes: Uint8Array | null = null;
-  let kind = input.kind;
-  if (input.remote && kind !== "remote-deleted") {
-    try {
-      remoteBytes = await downloadPlain(ready, input.fileId);
-    } catch (error) {
-      if (!isMissingFile(error)) throw error;
-      kind = "remote-deleted";
-    }
-  }
+  // Missing blobs and broken URLs are read errors, never tombstones.
+  const kind = input.kind;
+  const remoteBytes = input.remote && kind !== "remote-deleted"
+    ? await downloadPlain(ready, input.fileId, input.remote) : null;
   return {
     fileId: input.fileId,
     path: input.path,
@@ -1171,13 +1593,7 @@ async function pendingFromError(
       attempt,
     };
   }
-  let remoteBytes: Uint8Array | null = null;
-  try {
-    remoteBytes = await downloadPlain(ready, fileId);
-  } catch (readError) {
-    if (!isMissingFile(readError)) throw readError;
-    return pendingFromError(ready, fileId, path, localBytes, base, encoding, new SyncConflictError("deleted", null), attempt);
-  }
+  const remoteBytes = await downloadPlain(ready, fileId, error.file);
   return {
     fileId,
     path,
@@ -1192,9 +1608,12 @@ async function pendingFromError(
   };
 }
 
-async function downloadPlain(ready: ReadyClient, fileId: string): Promise<Uint8Array> {
+async function downloadPlain(ready: ReadyClient, fileId: string, expected?: RemoteFile): Promise<Uint8Array> {
   const item = await downloadItem(ready, fileId);
-  return ready.bases.materialize(item, () => ready.client.fetchCipher(item.url, item.sha256));
+  if (expected && (remoteRev(item)!==remoteRev(expected) || item.contentMac!==expected.contentMac)) {
+    throw new StalePlanError(t("planRemoteChanged"));
+  }
+  return ready.bases.materialize(item, () => ready.client.fetchCipher(item.url, item.sha256), false);
 }
 
 async function downloadItem(ready: ReadyClient, fileId: string) {
@@ -1204,12 +1623,8 @@ async function downloadItem(ready: ReadyClient, fileId: string) {
   return item;
 }
 
-function isMissingFile(error: unknown): boolean {
-  return error instanceof Error && /not on the server/i.test(error.message);
-}
-
 function conflictView(item: PendingConflict, index: number, total: number): ConflictView {
-  const markdown = item.path.toLowerCase().endsWith(".md");
+  const markdown = canDelta(item.path);
   return {
     index,
     total,
@@ -1249,6 +1664,7 @@ async function applyConflict(
   if (item.kind === "remote-deleted") {
     if (choice.action === "remote") {
       await deleteVaultPath(plugin, item.path);
+      await ready.bases.forget(item.fileId);
       delete index[item.fileId];
       return "resolved";
     }
@@ -1257,8 +1673,10 @@ async function applyConflict(
   }
   if (item.kind === "local-deleted") {
     if (choice.action === "local") {
-      await ready.client.deleteObjects(ready.vaultName, [item.fileId], plugin.app.vault.getFiles().length, false,
-        item.remote ? { [item.fileId]: remoteRev(item.remote) } : undefined);
+      const result=await ready.client.deleteObjects(ready.vaultName, [item.fileId], plugin.app.vault.getFiles().length, false,
+        item.remote ? { [item.fileId]: remoteRev(item.remote) } : undefined, true);
+      if (result.deleted!==1) throw new StalePlanError(t("planDeleteChanged"));
+      await ready.bases.forget(item.fileId);
       delete index[item.fileId];
       return "resolved";
     }
@@ -1423,38 +1841,57 @@ async function conflictCopyPath(plugin: InkwellPlugin, path: string, device: str
   return candidate;
 }
 
+async function storedPath(plugin: InkwellPlugin, ready: ReadyClient, stored: DownloadUrl): Promise<string> {
+  return safeVaultPath(
+    new TextDecoder().decode(await openBytes(ready.keys?.encKey ?? null, stored.pathCipher, `path:${stored.fileId}`)),
+    plugin.settings.obsidianConfig,
+    plugin.app.vault.configDir || ".obsidian",
+    true,
+  );
+}
+
 async function pullRemote(
   plugin: InkwellPlugin,
   ready: Awaited<ReturnType<typeof openBoundClient>>,
   remoteFile: RemoteFile,
   index: InkwellPlugin["settings"]["index"],
   enqueue: <T>(fn: () => Promise<T>) => Promise<T>,
+  localMac: string | undefined,
+  guard: (known: string | undefined, path: string) => Promise<void>,
 ): Promise<boolean> {
   if (remoteFile.size > fileLimit(plugin)) return false;
   const known = index[remoteFile.fileId]?.path;
   if (known && !shouldSync(plugin, known)) return false;
   const stored = await downloadItem(ready, remoteFile.fileId);
   if (stored.contentMac !== remoteFile.contentMac || remoteRev(stored) !== remoteRev(remoteFile)) {
-    throw new Error("Remote changed during download. Sync again.");
+    throw new StalePlanError(t("planRemoteChanged"));
   }
-  const path = safeVaultPath(new TextDecoder().decode(
-    await openBytes(ready.keys?.encKey ?? null, stored.pathCipher, `path:${remoteFile.fileId}`),
-  ), plugin.settings.obsidianConfig, plugin.app.vault.configDir || ".obsidian");
+  const path = await storedPath(plugin, ready, stored);
   if (!shouldSync(plugin, path)) return false;
-  const data = await ready.bases.materialize(stored, () => ready.client.fetchCipher(stored.url, stored.sha256));
+  const moveOnly =
+    known &&
+    known !== path &&
+    localMac === stored.contentMac &&
+    plugin.app.vault.getAbstractFileByPath(known) instanceof TFile;
+  const data = moveOnly
+    ? null
+    : await ready.bases.materialize(stored, () => ready.client.fetchCipher(stored.url, stored.sha256), canDelta(path));
   await enqueue(async () => {
+    await guard(known, path);
     const currentPath = known && known !== path ? known : "";
     const current = currentPath ? plugin.app.vault.getAbstractFileByPath(currentPath) : null;
     if (current instanceof TFile && !plugin.app.vault.getAbstractFileByPath(path)) {
+      await ensureVaultFolders(plugin.app.vault, path);
+      await guard(known, path);
       await plugin.app.vault.rename(current, path);
-    }
-    await writeVaultFile(plugin.app.vault, path, data);
+    } else if (!data) throw new StalePlanError(t("planRenameChanged"));
+    if (data) await writeVaultFile(plugin.app.vault, path, data);
     stampMtime(plugin, path, remoteFile.mtime);
     const rev = remoteRev(remoteFile);
     index[remoteFile.fileId] = {
       path,
       mtime: remoteFile.mtime,
-      size: data.byteLength,
+      size: data?.byteLength ?? remoteFile.size,
       contentMac: remoteFile.contentMac,
       encoding: remoteFile.encoding,
       syncedAt: Date.now(),
@@ -1485,24 +1922,10 @@ function fileLimit(plugin: InkwellPlugin): number {
   return clampMaxFileBytes(plugin.settings.maxFileBytes);
 }
 
-function indexedFileId(index: Record<string, FileIndexEntry>, path: string): string | undefined {
-  for (const [id, entry] of Object.entries(index)) {
-    if (entry.path === path) return id;
-  }
-  return undefined;
-}
-
 function autoChoice(policy: string, item: PendingConflict): ConflictChoice | null {
-  if (policy === "overwrite") {
-    if (item.kind === "remote-deleted") return { action: "remote" };
-    if (item.remoteBytes) return { action: "remote" };
-    return null;
-  }
-  if (policy === "snapshot") {
-    if (item.kind === "remote-deleted" && item.localBytes) return { action: "local" };
-    if (item.kind === "local-deleted" && item.remoteBytes) return { action: "remote" };
-    if (item.localBytes && item.remoteBytes) return { action: "both" };
-  }
+  if (item.kind !== "content" || !item.remoteBytes || !item.localBytes) return null;
+  if (policy === "overwrite") return { action: "remote" };
+  if (policy === "snapshot") return { action: "both" };
   return null;
 }
 
@@ -1527,8 +1950,7 @@ export async function restoreVault(
   const written: Array<{ path: string; fileId: string; contentMac: string; encoding: Encoding; rev: number }> = [];
   let restored = 0;
   const total = manifest.files.length;
-  for (let offset = 0; offset < total; offset += RESTORE_BATCH) {
-    const chunk = manifest.files.slice(offset, offset + RESTORE_BATCH);
+  for (const chunk of transferGroups(manifest.files, RESTORE_BATCH, 16*1024*1024, file=>file.size)) {
     const page = await client.urlList(vaultId, { downloads: chunk.map((file) => file.fileId) });
     if (page.missing.length > 0) throw new Error("This file is not on the server");
     const listed = new Map(page.downloads.map((item) => [item.fileId, item]));
@@ -1618,28 +2040,20 @@ async function runPoolMap<T, R>(items: T[], limit: number, worker: (item: T) => 
   const results = new Array<R>(items.length);
   let next = 0;
   const workers = Math.min(Math.max(1, limit), items.length);
-  await Promise.all(Array.from({ length: workers }, async () => {
+  // Drain in-flight transfers before handing control to the next run.
+  const settled = await Promise.allSettled(Array.from({ length: workers }, async () => {
     while (next < items.length) {
-      const index = next;
-      next += 1;
-      results[index] = await worker(items[index]);
+      const index = next++;
+      try {
+        results[index] = await worker(items[index]);
+      } catch (error) {
+        next = items.length;
+        throw error;
+      }
     }
   }));
+  for (const result of settled) if (result.status==="rejected") throw result.reason;
   return results;
-}
-
-async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
-  if (items.length === 0) return;
-  let next = 0;
-  const workers = Math.min(limit, items.length);
-  await Promise.all(Array.from({ length: workers }, async () => {
-    while (next < items.length) {
-      const current = next;
-      next += 1;
-      const item = items[current];
-      if (item !== undefined) await worker(item);
-    }
-  }));
 }
 
 async function transferWindow<T, R>(
@@ -2217,12 +2631,7 @@ function stampMtime(plugin: InkwellPlugin, path: string, mtime: number): void {
   }
 }
 
-async function writeVaultFile(vault: Vault, path: string, data: Uint8Array): Promise<void> {
-  const configDir = vault.configDir || ".obsidian";
-  if (isConfigDirPath(path, configDir)) {
-    await writeConfigFile(vault, path, data);
-    return;
-  }
+async function ensureVaultFolders(vault: Vault, path:string) {
   const folders = path.split("/");
   folders.pop();
   let current = "";
@@ -2236,6 +2645,15 @@ async function writeVaultFile(vault: Vault, path: string, data: Uint8Array): Pro
       }
     }
   }
+}
+
+async function writeVaultFile(vault: Vault, path: string, data: Uint8Array): Promise<void> {
+  const configDir = vault.configDir || ".obsidian";
+  if (isConfigDirPath(path, configDir)) {
+    await writeConfigFile(vault, path, data);
+    return;
+  }
+  await ensureVaultFolders(vault,path);
   const copy = new Uint8Array(data.byteLength);
   copy.set(data);
   const buffer = copy.buffer;

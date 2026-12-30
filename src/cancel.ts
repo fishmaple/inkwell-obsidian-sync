@@ -1,3 +1,12 @@
+import type { SyncFileRecord } from "./sync-log";
+
+export class UnsafeSyncError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafeSyncError";
+  }
+}
+
 /** Thrown when the user rebinds, unbinds, or otherwise cancels a running sync. */
 export class SyncCancelledError extends Error {
   constructor() {
@@ -8,6 +17,9 @@ export class SyncCancelledError extends Error {
 
 /** Identifies one sync run and lets network requests observe cancellation. */
 export interface SyncRun {
+  targetPath?: string;
+  preview?: boolean;
+  files?: SyncFileRecord[];
   readonly id: number;
   readonly signal: AbortSignal;
 }
