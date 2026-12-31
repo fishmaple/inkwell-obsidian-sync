@@ -528,8 +528,7 @@
 }
 .inkwell-key-risk strong {display:block;font-weight:var(--font-bold)}
 .inkwell-key-risk div {margin-top:5px}
-.inkwell-key-risk div,.inkwell-key-history,.inkwell-key-ack {font-size:var(--font-ui-small)}
-.inkwell-key-history {line-height:1.6;color:var(--text-muted)}
+.inkwell-key-risk div,.inkwell-key-ack {font-size:var(--font-ui-small)}
 .inkwell-password-field {display:flex;align-items:end;gap:8px;margin:16px 0 6px}
 .inkwell-password-field label {display:grid;flex:1;min-width:0;gap:6px}
 .inkwell-password-field input {width:100%;min-width:0}

@@ -43,13 +43,11 @@ class KeyDialog extends Modal {
     this.titleEl.setText(title + " · " + this.vault);
     const root = this.contentEl;
     root.addClass("inkwell-password");
-    if (!unlock) {
+    if (encrypt || cancelPending) {
       const risk = root.createDiv({cls:"inkwell-key-risk"});
       risk.setAttribute("role","alert");
-      risk.createEl("strong",{text:t(encrypt ? "encryptWarn" : cancelPending ? "cancelPendingWarn" : "removeEncryptionWarn")});
-      if (!cancelPending) risk.createDiv({text:t(encrypt ? "encryptScope" :
-        resume ? "removeEncryptionResume" : "removeEncryptionScope",{n:this.count})});
-      if (remove) root.createDiv({cls:"inkwell-key-history",text:t("removeEncryptionHistory")});
+      risk.createEl("strong",{text:t(encrypt ? "encryptWarn" : "cancelPendingWarn")});
+      if (encrypt) risk.createDiv({text:t("encryptScope",{n:this.count})});
     }
     if (this.purpose === "reencrypt") root.createEl("p",{text:t("reusePassword")});
     if (unlock) root.createEl("p",{text:t(history ? "unlockHistoryScope" : "unlockScope")});
@@ -76,10 +74,10 @@ class KeyDialog extends Modal {
     const tools = fresh ? root.createDiv({cls:"inkwell-actions"}) : null;
     const repeat = encrypt ? input(t("passwordRepeat"),true) : null;
     let ack:HTMLInputElement | undefined;
-    if (!unlock) {
+    if (encrypt || cancelPending) {
       const label = root.createEl("label",{cls:"inkwell-key-ack"});
       ack = label.createEl("input",{type:"checkbox"});
-      label.createSpan({text:t(encrypt ? "encryptAck" : cancelPending ? "cancelPendingAck" : "removeEncryptionAck")});
+      label.createSpan({text:t(encrypt ? "encryptAck" : "cancelPendingAck")});
     }
     const issue = root.createDiv({cls:"inkwell-password-error"});
     issue.setAttribute("aria-live","polite");

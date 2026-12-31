@@ -57,10 +57,10 @@ export class InkwellSettingTab extends PluginSettingTab {
       const state = await new SyncClient(resolveSyncHost(host),settings.apiToken).encryption(id);
       if (!current() || state.id!==id) return;
       const request = (action:KeyAction, purpose:PasswordPurpose) => button(passwordDialogTitle(purpose),async()=>{
-        const password = await requestVaultPassword(this.app,settings.boundVault,purpose,action==="encrypt" ? state.plain : state.sealed);
+        const password = await requestVaultPassword(this.app,settings.boundVault,purpose,state.plain);
         if (password===null || !current()) return;
         await plugin.manageVaultKey(state,action,password);
-        new Notice(t(action==="unlock" ? "keyUnlocked" : action==="decrypt" ? "encryptionRemoved" : "keyChanged"),8000);
+        if (action !== "decrypt") new Notice(t(action==="unlock" ? "keyUnlocked" : "keyChanged"),8000);
       });
       if (state.conversion) {
         row.setDesc(t("conversionPending"));

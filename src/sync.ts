@@ -1296,7 +1296,8 @@ export async function changeVaultKey(
       await putFile(destination,file.fileId,path,bytes,mac,enabling ? "e2ee" : "plain",file.mtime,item.rev,false,access.proof);
       // No plaintext snapshot or patch from before the conversion should survive.
       await ready.bases.forget(file.fileId);
-      plugin.showProgress(t(enabling ? "syncProgress" : "removingEncryption",{done:++done,total:converting.length}));
+      plugin.showProgress(t(enabling ? "syncProgress" : "removingEncryption", { done: ++done, total: converting.length }),
+        enabling ? "all" : "settings");
     }
   }
   check();

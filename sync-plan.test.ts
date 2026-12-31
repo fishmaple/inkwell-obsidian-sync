@@ -234,12 +234,12 @@ async function fixture() {
     data,
     settings,
     plugin,
-    main() {
+    main(useProgressNotices = false) {
       const instance = new module.exports.InkwellPlugin();
       Object.assign(instance.settings, settings, { sharedConfig:false, changeCursor:4, lastSyncAt:123, lastSyncSummary:"previous" });
       instance.app = plugin.app;
       instance.saveSettings = async () => { state.saves++; };
-      instance.showProgress = () => { state.progress++; };
+      if (!useProgressNotices) instance.showProgress = () => { state.progress++; };
       instance.onStatus = (text:string) => state.status.push(text);
       Object.assign(state, { saves:0, progress:0, status:[] });
       return instance;
@@ -765,7 +765,7 @@ test("an incomplete old setup cannot be unlocked by guessing a password",async()
 });
 
 test("the vault dialog converts stored bytes only, verifies before resuming, and keeps the local draft",async()=>{
-  const {state,settings,plugin,run,changeKey,data}=await fixture();
+  const {state,settings,plugin,run,changeKey,data,main}=await fixture();
   state.set("a.md","different local draft");
   await state.track("a.md","server copy");
   settings.index={};
@@ -814,7 +814,11 @@ test("the vault dialog converts stored bytes only, verifies before resuming, and
   await assert.rejects(apply("decrypt","h7Vr5r"),/密码/);
   assert.equal(writes,1);
   assert.equal(current.conversion,"");
+  const app = main(true);
+  plugin.showProgress = app.showProgress.bind(app);
   await apply("decrypt");
+  assert.equal(app.currentSyncProgress()?.text, "正在移除加密 1/1");
+  assert.deepEqual(state.notices, []);
   assert.equal(writes,2);
   assert.equal(current.encrypted,false);
   assert.equal(body.v,0);

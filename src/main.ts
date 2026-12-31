@@ -825,11 +825,7 @@ export default class InkwellPlugin extends Plugin {
     this.stopTimer = cancel;
   }
 
-  /**
-   * `settings` updates the settings line and leaves the status bar alone, so a
-   * finished summary cannot cover the pending-pull cue.
-   */
-  showProgress(text: string): void {
+  showProgress(text: string, target: "all" | "settings" = "all"): void {
     const now = Date.now();
     if (this.progressText === null) this.progressStartedAt = now;
     this.progressText = text;
@@ -839,6 +835,7 @@ export default class InkwellPlugin extends Plugin {
       this.progressTotal = Number(match[2]);
     }
     this.onProgress?.();
+    if (target === "settings") return;
     if (!this.progressNotice) {
       this.progressNotice = new Notice(text, 0);
       this.progressAt = now;
