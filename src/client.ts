@@ -133,9 +133,13 @@ export class SyncClient {
     return this.authed("GET", `/api/v1/manifest?vault=${encodeURIComponent(vault)}`);
   }
 
-  changes(vault: string, since: number): Promise<ChangesResponse> {
+  changes(vault: string, since: number, check?: { known?: string; accessToken: string }): Promise<ChangesResponse> {
     const query = new URLSearchParams({ vault, since: String(since) });
-    return this.authed("GET", `/api/v1/changes?${query.toString()}`);
+    if (check) {
+      query.set("check", "auto");
+      if (check.known) query.set("known", check.known);
+    }
+    return this.authed("GET", `/api/v1/changes?${query.toString()}`, undefined, check?.accessToken);
   }
 
   async putObject(
@@ -523,9 +527,10 @@ export class SyncClient {
     return this.authed("POST", "/api/v1/logout");
   }
 
-  private async authed<T>(method: string, path: string, payload?: unknown): Promise<T> {
+  private async authed<T>(method: string, path: string, payload?: unknown, accessToken?: string): Promise<T> {
     const bodyText = payload === undefined ? "" : JSON.stringify(payload);
     const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    if (accessToken) headers["x-access-token"] = accessToken;
     if (bodyText) headers["content-type"] = "application/json; charset=utf-8";
     const response = await send(method, this.host + path, headers, bodyText || undefined, this.onRetry);
     if (response.status === 401) throw new SessionExpiredError();

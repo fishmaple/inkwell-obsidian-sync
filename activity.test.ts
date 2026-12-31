@@ -108,3 +108,13 @@ test("the default sync limit includes large attachments and preserves a user's l
   assert.equal(clampMaxFileBytes(16 * 1024 * 1024), 16 * 1024 * 1024);
   assert.ok(MAX_BODY_BYTES > Math.ceil((MAX_FILE_BYTES + 16) / 3) * 4);
 });
+
+test("long idle polling slows to five and ten minutes and activity resets it", () => {
+  const queue=new EditQueue();
+  queue.touch(0);
+  assert.equal(queue.interval(30,30*60_000),300_000);
+  assert.equal(queue.interval(30,60*60_000),600_000);
+  assert.equal(queue.interval(1800,61*60_000),1_800_000);
+  queue.touch(61*60_000);
+  assert.equal(queue.interval(30,61*60_000),30_000);
+});

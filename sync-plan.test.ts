@@ -53,7 +53,8 @@ test("transfer groups are bounded by count and bytes and still schedule big file
 // Bundle the real planner with an in-memory transport and a minimal Obsidian
 // adapter. No server or vault on the test machine is read or modified.
 import { build } from "esbuild";
-import { plainFileId, plainMac } from "./shared/src/crypto";
+import { deriveKeys, openBytes, plainFileId, plainMac } from "./shared/src/crypto";
+import { bodyAad } from "./shared/src/patch";
 import { allSuffixes } from "./src/file-kinds";
 import { DEFAULT_OBSIDIAN_CONFIG } from "./src/obsidian-config";
 
@@ -76,7 +77,7 @@ const runtime = build({
           const stubs: Record<string, string> = {
             obsidian: `export class TFile{};mock.TFile=TFile;export class Modal{};export class Notice{};export class FileSystemAdapter{};export const getLanguage=()=>mock.lang??"zh"`,
             "./client": `export class SyncClient{constructor(){return mock.client}}
-          export const resolveSyncHost=x=>x, fetchBootstrap=()=>({}), fetchHealth=()=>({syncPolicy:mock.policy}),
+          export const resolveSyncHost=x=>x, fetchBootstrap=async()=>{mock.calls.push("bootstrap"); return {}}, fetchHealth=async()=>{mock.calls.push("health"); return {syncPolicy:mock.policy}},
           sha256Hex=()=>"", includeCheckpoint=()=>true,openExternal=()=>{};export class SyncConflictError extends Error{};export class SessionExpiredError extends Error{}`,
             "./conflict": `export const askConflict=(_,view)=>{mock.question=view.kind;return {action:"skip"}}`,
             "./preview": `export const confirmPlan=(...args)=>mock.confirm(...args)`,
@@ -94,6 +95,7 @@ async function fixture() {
     point: false,
     metadata: 0,
     applied: [],
+    calls: [],
     preview: [],
     read: [],
     remote: [],
@@ -108,8 +110,20 @@ async function fixture() {
   const module = { exports: {} as any };
   new Function("module", "mock", (await runtime).outputFiles[0].text)(module, state);
   state.client = {
-    changes: () => ({ changes: [], cursor: 4 }),
+    changes(_vault: string, since: number, options?: {known?:string}) {
+      state.calls.push("changes");
+      if (!options) return { changes: [], cursor: 4 };
+      const version = state.version ?? "version1";
+      const details = {
+        vaultId:"vault", vaultName:"demo", encrypted:false, requireEncryption:!!state.requireEncryption,
+        heads: state.heads ?? {}, syncPolicy:state.policy, batchSize:100,
+        limits: {trashDays:30,trashMaxFiles:200,maxBytes:0,maxFiles:0},
+      };
+      return { since, cursor:since, more:false, changes:[],
+        check:{ version, now:Date.now(), flush:state.flush ?? [], state:options.known===version?undefined:details } };
+    },
     manifest() {
+      state.calls.push("manifest");
       state.metadata++;
       return { files: state.remote, cursor: 4 };
     },
@@ -117,10 +131,11 @@ async function fixture() {
       return { downloads: [], missing: query.downloads };
     },
     putPolicy() {
+      state.calls.push("policy");
       state.applied.push("policy");
     },
-    deltaHeads: () => ({ now: Date.now(), heads: {} }),
-    historyFlush: () => ({ files: [] }),
+    deltaHeads: () => {state.calls.push("delta-heads"); return { now: Date.now(), heads: {} };},
+    historyFlush: () => {state.calls.push("history-flush"); return { files: [] };},
     deleteObjects(_name: string, ids: string[], _n: number, _u: boolean, _expected: any, confirmed: boolean) {
       state.applied.push(confirmed ? "confirmed" : "unconfirmed");
       return { deleted: ids.length };
@@ -136,6 +151,12 @@ async function fixture() {
   const data = new Map<string, Buffer>();
   const settings = {
     apiToken: "dummy",
+    encryptNotes: false,
+    secretKey: "",
+    maxFileBytes: 16 * 1024 * 1024,
+    changeCursor: undefined as number | undefined,
+    checkpointRetries: {},
+    vaultMaxFiles:0, vaultMaxBytes:0, trashDays:30, trashMaxFiles:200,
     boundVault: "demo",
     boundVaultId: "vault",
     accountId: "a",
@@ -149,7 +170,7 @@ async function fixture() {
   };
   const plugin = {
     settings,
-    alignEncryptionWithRemote() {},
+    alignEncryptionWithRemote(known?:boolean) { if (known===undefined) state.calls.push("vaults"); },
     verifiedFiles: new Map(),
     showProgress() {},
     isEditingPath() {
@@ -190,6 +211,7 @@ async function fixture() {
       size: Buffer.byteLength(text),
       rev: 1,
       mtime: 1,
+      syncedAt: 1,
       encoding: "plain",
     };
     settings.index[fileId] = entry;
@@ -201,8 +223,10 @@ async function fixture() {
     data,
     settings,
     run,
-    sync: (manual = false, options = {}) =>
-      module.exports.pushVault(plugin, manual ? "manual" : "auto", "both", { ...run, ...options }),
+    sync: (manual = false, options = {}) => {
+      state.run = { ...run, ...options };
+      return module.exports.pushVault(plugin, manual ? "manual" : "auto", "both", state.run);
+    },
   };
 }
 
@@ -274,7 +298,7 @@ test("verified notes avoid reopening unchanged files and reading remote bodies",
   await sync();
   await sync();
   assert.deepEqual(state.read, ["one.md"]);
-  assert.deepEqual(state.applied, ["policy", "policy"]);
+  assert.deepEqual(state.applied, ["policy"]);
 });
 
 test("neither a stale cursor nor changing metadata permits an unverified preview", async () => {
@@ -406,4 +430,167 @@ test("a stale preview stops the entire queue even if a large upload hit the conf
   state.client.putObjects = (jobs: any[]) => jobs.map(({ fileId }) => ({ fileId, conflict: { file: null } }));
   await assert.rejects(sync(true, { preview: true }), /remote file changed during preview/);
   assert.deepEqual(state.read, ["a.mp4"]);
+});
+
+test("an unchanged automatic pass makes one request even with a cold cache, and never posts unchanged limits", async () => {
+  const {state, settings, sync} = await fixture();
+  state.set("hello.md","hello");
+  await state.track("hello.md","hello");
+  settings.changeCursor = 4;
+  for (let round=0;round<3;round++) {
+    state.calls.length = 0;
+    await sync();
+    assert.deepEqual(state.calls, ["changes"]);
+    assert.equal(state.run.checkedOnly, true);
+    assert.deepEqual(state.applied, []);
+    assert.equal(settings.changeCursor, 4);
+  }
+  assert.deepEqual(state.read, ["hello.md"]);
+  settings.trashDays++;
+  await sync();
+  await sync();
+  assert.deepEqual(state.applied, ["policy"]);
+  state.calls.length=0;
+  await sync(true);
+  assert.ok(state.calls.includes("history-flush"));
+  assert.ok(!state.calls.includes("policy"));
+});
+
+test("empty change logs never hide local edits, deletes, configuration changes or due history", async () => {
+  const {state,settings,sync,data}=await fixture();
+  const file=state.set("note.md","hello");
+  await state.track("note.md","hello");
+  settings.changeCursor=4;
+  await sync();
+  state.flush=[Object.keys(settings.index)[0]];
+  state.client.putCheckpoint=async()=>{state.calls.push("checkpoint");};
+  await sync();
+  assert.ok(state.calls.includes("checkpoint"));
+  state.flush=[];
+  data.set("note.md",Buffer.from("world"));
+  file.stat.mtime++;
+  await sync();
+  assert.equal(state.applied[0].label,"note.md");
+  state.local.length=0;
+  await assert.rejects(sync(), {name:"UnsafeSyncError"});
+  state.requireEncryption=true;
+  state.version="version2";
+  await assert.rejects(sync(),/加密/);
+});
+
+test("refuse an unrecognized cache version and do not swallow failed policy writes",async()=>{
+  const {state,settings,sync}=await fixture();
+  settings.changeCursor=4;
+  settings.trashDays=50;
+  const original=state.client.putPolicy;
+  state.client.putPolicy=async()=>{throw Error("write failed");};
+  await assert.rejects(sync(),/write failed/);
+  state.client.putPolicy=original;
+  await sync();
+  assert.deepEqual(state.applied,["policy"]);
+  state.client.changes=()=>({since:4,cursor:4,changes:[],more:false,check:{version:"other",now:1000,flush:[]}});
+  await assert.rejects(sync(),/Invalid sync state/);
+  assert.equal(settings.changeCursor,4);
+});
+
+test("a nonempty poll reuses the returned page and conservatively handles remote deletions",async()=>{
+  const {state,settings,sync}=await fixture();
+  state.set("a.md","one");
+  await state.track("a.md","one");
+  settings.changeCursor=4;
+  const getPage=state.client.changes;
+  state.client.changes=(...args:any[])=>({...getPage(...args),cursor:5,
+    changes:[{seq:5,op:"delete",fileId:state.remote[0].fileId}]});
+  await assert.rejects(sync(),{name:"UnsafeSyncError"});
+  assert.deepEqual(state.calls,["changes"]);
+  assert.deepEqual(state.applied,[]);
+  assert.equal(settings.changeCursor,4);
+});
+
+test("an untracked oversized local file does not pin the cursor or fill the log on every idle poll",async()=>{
+  const {state,settings,sync}=await fixture();
+  settings.maxFileBytes=1024*1024;
+  const file=state.set("large.mp4","x");
+  file.stat.size=2*1024*1024;
+  await sync();
+  assert.equal(settings.changeCursor,4);
+  state.calls.length=0;
+  await sync();
+  assert.deepEqual(state.calls,["changes"]);
+  assert.equal(state.run.checkedOnly,true);
+  assert.deepEqual(state.read,[]);
+  file.stat.size=1;
+  await sync();
+  assert.equal(state.applied.at(-1).label,"large.mp4");
+});
+
+test("an idle check retains a real metadata change even if the content is identical",async()=>{
+  const {state,settings,sync}=await fixture();
+  const file=state.set("a.md","a");
+  await state.track("a.md","a");
+  settings.changeCursor=4;
+  file.stat.mtime=12;
+  await sync();
+  assert.equal(Object.values(settings.index)[0].mtime,12);
+  assert.ok(!state.run.checkedOnly);
+  await sync();
+  assert.equal(state.run.checkedOnly,true);
+});
+
+test("enabling encryption stops automatic plaintext retries and requires a separate verified preview",async()=>{
+  const {state,settings,sync,data}=await fixture();
+  settings.encryptNotes=true;
+  settings.secretKey="test encryption key for the fixture";
+  state.set("a.md","different local draft");
+  await state.track("a.md","server copy");
+  settings.index={};
+  const one=state.remote[0];
+  one.pathCipher={v:0,raw:Buffer.from("a.md").toString("base64")};
+  let reads=0,lists=0,writes=0;
+  let body={v:0,raw:Buffer.from("server copy").toString("base64")};
+  state.client.urlList=()=>{lists++;return {downloads:[one],missing:[]};};
+  state.client.fetchCipher=()=>{reads++;return body;};
+  state.client.putObject=(fileId:string,payload:any)=>{
+    writes++;
+    assert.equal(fileId,one.fileId);
+    assert.equal(payload.parentRev,1);
+    assert.equal(payload.encoding,"e2ee");
+    body=payload.contentCipher;
+    Object.assign(one,payload,{rev:2});
+    return one;
+  };
+  await assert.rejects(sync(false,{targetPath:"a.md"}),{name:"UnsafeSyncError"});
+  assert.equal(lists,0);
+  assert.equal(reads,0);
+  assert.equal(writes,0);
+  const confirm=state.confirm;
+  state.confirm=()=>"cancel";
+  await assert.rejects(sync(true,{preview:true}),{name:"SyncCancelledError"});
+  assert.equal(reads,0);
+  state.confirm=confirm;
+  const changes=state.client.changes;
+  state.client.changes=()=>({changes:[],cursor:5,more:false});
+  await assert.rejects(sync(true,{preview:true}),/远端/);
+  assert.equal(reads,0);
+  assert.equal(writes,0);
+  state.client.changes=changes;
+  const good=body;
+  body={v:0,raw:Buffer.from("wrong").toString("base64")};
+  await assert.rejects(sync(true,{preview:true}),/fingerprint mismatch/);
+  assert.equal(writes,0);
+  body=good;
+  await sync(true,{preview:true});
+  assert.equal(state.run.convertedRemote,true);
+  assert.equal(writes,1);
+  assert.equal(body.v,1);
+  const keys=await deriveKeys(settings.secretKey);
+  assert.equal(Buffer.from(await openBytes(keys.encKey,body as any,bodyAad(one.fileId))).toString(),"server copy");
+  assert.equal(data.get("a.md")!.toString(),"different local draft");
+  assert.equal(settings.changeCursor,null);
+  state.confirm=(_:unknown,__:string,rows:any[])=>{
+    assert.deepEqual(rows.map(r=>r.action),["conflict"]);
+    throw Error("checked preview");
+  };
+  await assert.rejects(sync(true,{preview:true}),/checked preview/);
+  assert.equal(writes,1);
 });

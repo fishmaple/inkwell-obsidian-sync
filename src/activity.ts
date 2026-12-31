@@ -82,8 +82,12 @@ export class EditQueue {
     return path ? { path, wait: Math.max(0, deadline - now) } : undefined;
   }
 
+  isIdle(now = Date.now()) { return now - this.activity >= idleMs; }
+
   interval(baseSeconds: number, now = Date.now()) {
     const idle = Math.floor(Math.max(0, now - this.activity) / idleMs);
-    return baseSeconds * 1000 * (idle >= 3 ? 5 : idle >= 1 ? 2 : 1);
+    const factor = idle >= 12 ? 20 : idle >= 6 ? 10 : idle >= 3 ? 5 : idle >= 1 ? 2 : 1;
+    // Cap automatic backoff at ten minutes, respecting a longer user interval.
+    return Math.min(baseSeconds * factor, Math.max(600, baseSeconds)) * 1000;
   }
 }

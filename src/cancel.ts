@@ -17,6 +17,8 @@ export class SyncCancelledError extends Error {
 
 /** Identifies one sync run and lets network requests observe cancellation. */
 export interface SyncRun {
+  checkedOnly?: boolean;
+  convertedRemote?: boolean;
   targetPath?: string;
   preview?: boolean;
   files?: SyncFileRecord[];

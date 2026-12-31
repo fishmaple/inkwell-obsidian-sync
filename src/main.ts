@@ -78,6 +78,7 @@ export interface SyncSettings {
   transferParallel: number;
   excludePatterns: string[];
   maxFileBytes: number;
+  lastAppliedPolicy?: string;
   vaultMaxFiles: number;
   vaultMaxBytes: number;
   trashDays: number;
@@ -273,8 +274,10 @@ export default class InkwellPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on("file-open", file => {
       if (this.lastEditor && this.lastEditor !== file?.path) this.edits.leave(this.lastEditor);
       this.lastEditor = file?.path;
+      const idle = this.edits.isIdle();
       this.edits.touch();
-      this.armEdits();
+      if (idle) this.reschedule();
+      else this.armEdits();
       this.refreshLiveStatus();
     }));
     this.registerEvent(this.app.workspace.on("editor-change", (editor, info) => {
@@ -282,6 +285,7 @@ export default class InkwellPlugin extends Plugin {
       if (!file || !isPathSyncSelected(this, file.path)) return;
       this.lastEditor = file.path;
       if (this.settings.autoSync && hasActiveBinding(this.settings)) {
+        if (this.edits.isIdle()) { this.edits.touch(); this.reschedule(); }
         this.edits.edit(file.path, Date.now(), info instanceof MarkdownView ? async () => {
           // Obsidian can reuse a leaf for a different file before file-open.
           // In that case wait for the original file's vault write signal.
@@ -296,9 +300,16 @@ export default class InkwellPlugin extends Plugin {
         this.refreshLiveStatus();
       }
     }));
+    this.registerDomEvent(window, "focus", () => {
+      if (!this.settings.autoSync || !this.edits.isIdle()) return;
+      this.edits.touch();
+      this.reschedule();
+      if (!this.syncing) void this.syncNow(false);
+    });
     this.registerDomEvent(window, "online", () => {
       if (!this.settings.autoSync) return;
       this.edits.touch();
+      this.reschedule();
       this.reconnect = true;
       if (!this.syncing) this.followQueued();
     });
@@ -609,8 +620,8 @@ export default class InkwellPlugin extends Plugin {
     this.settings.encryptNotes = false;
   }
 
-  async alignEncryptionWithRemote(): Promise<boolean> {
-    const encrypted = await this.remoteEncrypted();
+  async alignEncryptionWithRemote(known?: boolean): Promise<boolean> {
+    const encrypted = known ?? await this.remoteEncrypted();
     if (this.settings.encryptNotes === encrypted) return false;
     if (encrypted) this.clearFileIndex();
     this.settings.encryptNotes = encrypted;
@@ -1041,6 +1052,7 @@ export default class InkwellPlugin extends Plugin {
       return false;
     }
     const startedAt = Date.now();
+    const previousSync = this.settings.lastSyncAt;
     const vault = this.settings.boundVault;
     this.settings.lastSyncAt = startedAt;
     this.lastSyncErrorText = null;
@@ -1059,7 +1071,15 @@ export default class InkwellPlugin extends Plugin {
     };
     try {
       const summary = await pushVault(this, manual ? "manual" : "auto", pass, run);
-      if (run.preview && !this.isRunCancelled(run)) this.settings.pendingPreview = false;
+      if (run.checkedOnly && !this.isRunCancelled(run)) {
+        // An empty poll is not a file sync. Keep the last meaningful summary
+        // and avoid rewriting the local index and sync log on each timer tick.
+        this.settings.lastSyncAt = previousSync;
+        this.onSyncMeta?.();
+        this.setStatus(this.settings.lastSyncSummary || t("notSynced"), "settings");
+        return true;
+      }
+      if (run.preview && !this.isRunCancelled(run)) this.settings.pendingPreview = !!run.convertedRemote;
       // Persist the completed run with its index in the same settings write.
       const previous = this.settings.syncLog;
       record("success", summary);

@@ -96,7 +96,35 @@ export interface ChangeEntry {
   encoding: Encoding;
 }
 
+export interface SyncLimits {
+  trashDays: number;
+  trashMaxFiles: number;
+  maxFiles: number;
+  maxBytes: number;
+}
+
+/** Cached only for this account, vault, configuration and change-log head. */
+export interface SyncCheckState {
+  vaultId: string;
+  vaultName: string;
+  encrypted: boolean;
+  requireEncryption: boolean;
+  batchSize: number;
+  syncPolicy?: SyncPolicy;
+  limits: SyncLimits;
+  heads: Record<string, DeltaHead>;
+}
+
+export interface SyncCheck {
+  version: string;
+  state?: SyncCheckState;
+  now: number;
+  /** Time can make a checkpoint due without advancing the change log. */
+  flush: string[];
+}
+
 export interface ChangesResponse {
+  check?: SyncCheck;
   since: number;
   cursor: number;
   more: boolean;

@@ -6,7 +6,7 @@ import { bodyAad, patchAad, applyPatch } from "../shared/src/patch";
 import { MIN_SECRET_LENGTH, MAX_FILE_BYTES, type PayloadCipher, type Encoding } from "../shared/src/protocol";
 import { canDelta } from "../src/sync-plan";
 
-const help = `Inkwell 0.4.2-beta · Node 22+
+const help = `Inkwell 0.4.2-beta.1 · Node 22+
 Set INKWELL_URL, then login or supply INKWELL_TOKEN. Use INKWELL_VAULT and
 INKWELL_SECRET (encrypted vault only). Never pass credentials as arguments.
 login (INKWELL_CODE + INKWELL_LOGIN_KEY, or single-user INKWELL_ACCESS_TOKEN)
