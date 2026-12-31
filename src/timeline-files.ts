@@ -33,8 +33,9 @@ export function historyChain(versions: FileVersionInfo[], file: Entry) {
 
 function sourceKeys(ready: Source, file: Entry) {
   if (file.encoding === "plain") return null;
-  if (!ready.keys) throw Error("Missing key");
-  return ready.keys;
+  const keys=ready.historyKeys ?? ready.keys;
+  if (!keys) throw Error("Missing key");
+  return keys;
 }
 
 export async function planFile(ready: Source, file: Entry): Promise<FilePlan> {
@@ -97,8 +98,8 @@ async function readFile(ready: Source, file: FilePlan) {
 
 // Recompute IDs and authenticated envelopes for the new vault, even for the same path.
 // Never change the binding or write into a source vault.
-export async function copyFile(ready: Source, target: {name:string; id:string; encrypted:boolean}, file: FilePlan) {
-  const {keys,client} = ready;
+export async function copyFile(ready: Source, target: {name:string; id:string; encrypted:boolean}, file: FilePlan, keys = ready.keys) {
+  const {client} = ready;
   if (target.id===ready.vaultId || target.name===ready.vaultName || !target.id || !!keys!==target.encrypted ||
       (file.encoding==="e2ee" && !keys) || file.unavailable) throw Error("Invalid clone target");
   const bytes = await readFile(ready,file);

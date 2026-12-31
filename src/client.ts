@@ -5,6 +5,8 @@ import {
   normalizeHost,
   remoteRev,
   type ChangesResponse,
+  type EncryptionState,
+  type EncryptionCommand,
   type ConflictBody,
   type DownloadUrl,
   type Manifest,
@@ -175,6 +177,7 @@ export class SyncClient {
       "content-type": "application/json; charset=utf-8",
     }, JSON.stringify({
       vault: payload.vault,
+      conversionProof: payload.conversionProof,
       skipHistory: payload.skipHistory === true || history?.skipHistory === true,
       vaultId: payload.vaultId,
       pathCipher: payload.pathCipher,
@@ -510,6 +513,14 @@ export class SyncClient {
 
   webSession(): Promise<{ code: string }> {
     return this.authed("POST", "/api/v1/web-session");
+  }
+
+  encryption(vaultId:string): Promise<EncryptionState> {
+    return this.authed("GET", "/api/v1/vaults/" + encodeURIComponent(vaultId) + "/encryption");
+  }
+
+  changeEncryption(vaultId:string, command:EncryptionCommand, accessToken?: string): Promise<Pick<EncryptionState,"encrypted"|"conversion">> {
+    return this.authed("POST", "/api/v1/vaults/" + encodeURIComponent(vaultId) + "/encryption",command,accessToken);
   }
 
   async ensureVault(name: string, encrypted = false, create = false): Promise<VaultStat> {

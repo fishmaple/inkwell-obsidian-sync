@@ -1,3 +1,4 @@
+import { requestVaultPassword } from "./key-dialog";
 import { Modal, Notice, type App } from "obsidian";
 import type { VaultStat } from "../shared/src/protocol";
 import { DuplicateVaultError, SyncClient, resolveSyncHost } from "./client";
@@ -127,9 +128,17 @@ class BindPrompt extends Modal {
       } else {
         const name = (this.nameInput?.value ?? "").trim();
         if (!name || /[\u0000-\u001f\u007f\\/]/.test(name) || name.length > 120) throw new Error(t("badVaultName"));
-        const remote = await new SyncClient(resolveSyncHost(this.plugin.settings.host), token).ensureVault(name, this.encrypted, true);
+        const host = this.plugin.settings.host;
+        const password = this.encrypted ? await requestVaultPassword(this.app,name,"encrypt") : "";
+        if (password === null || token !== this.plugin.settings.apiToken || host !== this.plugin.settings.host) {
+          this.busy = false;
+          return;
+        }
+        const client = new SyncClient(resolveSyncHost(host),token);
+        const remote = await client.ensureVault(name,false,true);
         if (!remote.id) throw new Error(t("needBind"));
         await this.plugin.bindVault(remote.name, remote.encrypted, remote.id);
+        if (password) await this.plugin.manageVaultKey(await client.encryption(remote.id),"encrypt",password);
       }
       this.plugin.settings.syncMode = mode === "push_only" ? "push_only" : "bidirectional";
       await this.plugin.saveSettings();

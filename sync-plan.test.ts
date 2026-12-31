@@ -53,8 +53,7 @@ test("transfer groups are bounded by count and bytes and still schedule big file
 // Bundle the real planner with an in-memory transport and a minimal Obsidian
 // adapter. No server or vault on the test machine is read or modified.
 import { build } from "esbuild";
-import { deriveKeys, openBytes, plainFileId, plainMac } from "./shared/src/crypto";
-import { bodyAad } from "./shared/src/patch";
+import { plainFileId, plainMac } from "./shared/src/crypto";
 import { allSuffixes } from "./src/file-kinds";
 import { DEFAULT_OBSIDIAN_CONFIG } from "./src/obsidian-config";
 
@@ -110,6 +109,10 @@ async function fixture() {
   const module = { exports: {} as any };
   new Function("module", "mock", (await runtime).outputFiles[0].text)(module, state);
   state.client = {
+    encryption() {
+      state.calls.push("encryption");
+      return state.encryption ?? { id:"vault", encrypted:false, conversion:"", box:null };
+    },
     changes(_vault: string, since: number, options?: {known?:string}) {
       state.calls.push("changes");
       if (!options) return { changes: [], cursor: 4 };
@@ -171,6 +174,7 @@ async function fixture() {
   const plugin = {
     settings,
     alignEncryptionWithRemote(known?:boolean) { if (known===undefined) state.calls.push("vaults"); },
+    saveSettings:async()=>{},
     verifiedFiles: new Map(),
     showProgress() {},
     isEditingPath() {
@@ -222,6 +226,8 @@ async function fixture() {
     state,
     data,
     settings,
+    plugin,
+    changeKey:module.exports.changeVaultKey,
     run,
     sync: (manual = false, options = {}) => {
       state.run = { ...run, ...options };
@@ -537,60 +543,90 @@ test("an idle check retains a real metadata change even if the content is identi
   assert.equal(state.run.checkedOnly,true);
 });
 
-test("enabling encryption stops automatic plaintext retries and requires a separate verified preview",async()=>{
-  const {state,settings,sync,data}=await fixture();
+test("an ordinary sync cannot turn pending plaintext into ciphertext even after preview",async()=>{
+  const {state,settings,sync}=await fixture();
   settings.encryptNotes=true;
-  settings.secretKey="test encryption key for the fixture";
+  settings.secretKey="old key from an incomplete operation";
+  state.encryption={id:"vault",encrypted:true,conversion:"",box:null};
   state.set("a.md","different local draft");
   await state.track("a.md","server copy");
   settings.index={};
-  const one=state.remote[0];
-  one.pathCipher={v:0,raw:Buffer.from("a.md").toString("base64")};
-  let reads=0,lists=0,writes=0;
-  let body={v:0,raw:Buffer.from("server copy").toString("base64")};
-  state.client.urlList=()=>{lists++;return {downloads:[one],missing:[]};};
-  state.client.fetchCipher=()=>{reads++;return body;};
-  state.client.putObject=(fileId:string,payload:any)=>{
-    writes++;
-    assert.equal(fileId,one.fileId);
-    assert.equal(payload.parentRev,1);
-    assert.equal(payload.encoding,"e2ee");
-    body=payload.contentCipher;
-    Object.assign(one,payload,{rev:2});
-    return one;
-  };
+  let lists=0;
+  state.client.urlList=()=>{lists++;throw Error("unexpected download");};
   await assert.rejects(sync(false,{targetPath:"a.md"}),{name:"UnsafeSyncError"});
+  await assert.rejects(sync(true,{preview:true}),{name:"UnsafeSyncError"});
   assert.equal(lists,0);
-  assert.equal(reads,0);
-  assert.equal(writes,0);
-  const confirm=state.confirm;
-  state.confirm=()=>"cancel";
-  await assert.rejects(sync(true,{preview:true}),{name:"SyncCancelledError"});
-  assert.equal(reads,0);
-  state.confirm=confirm;
-  const changes=state.client.changes;
-  state.client.changes=()=>({changes:[],cursor:5,more:false});
-  await assert.rejects(sync(true,{preview:true}),/远端/);
-  assert.equal(reads,0);
-  assert.equal(writes,0);
-  state.client.changes=changes;
-  const good=body;
-  body={v:0,raw:Buffer.from("wrong").toString("base64")};
-  await assert.rejects(sync(true,{preview:true}),/fingerprint mismatch/);
-  assert.equal(writes,0);
-  body=good;
-  await sync(true,{preview:true});
-  assert.equal(state.run.convertedRemote,true);
-  assert.equal(writes,1);
-  assert.equal(body.v,1);
-  const keys=await deriveKeys(settings.secretKey);
-  assert.equal(Buffer.from(await openBytes(keys.encKey,body as any,bodyAad(one.fileId))).toString(),"server copy");
-  assert.equal(data.get("a.md")!.toString(),"different local draft");
-  assert.equal(settings.changeCursor,null);
-  state.confirm=(_:unknown,__:string,rows:any[])=>{
-    assert.deepEqual(rows.map(r=>r.action),["conflict"]);
-    throw Error("checked preview");
+  assert.deepEqual(state.applied,[]);
+  assert.deepEqual(state.read,[]);
+  state.encryption.conversion="decrypt";
+  await assert.rejects(sync(true),{name:"UnsafeSyncError"});
+  assert.deepEqual(state.applied,[]);
+});
+
+test("an incomplete old setup cannot be unlocked by guessing a password",async()=>{
+  const {state,settings,plugin,run,changeKey}=await fixture();
+  settings.encryptNotes=true;
+  state.encryption={id:"vault",encrypted:true,conversion:"",box:null,hasProtectedData:false,plain:1,sealed:0,cursor:4,requireEncryption:false};
+  await assert.rejects(changeKey(plugin,state.encryption,"unlock","h7Vr5q",run),/加密/);
+  await assert.rejects(changeKey(plugin,state.encryption,"encrypt","abc123",run),/简单/);
+  assert.deepEqual(state.applied,[]);
+  assert.equal(settings.secretKey,"");
+});
+
+test("the vault dialog converts stored bytes only, verifies before resuming, and keeps the local draft",async()=>{
+  const {state,settings,plugin,run,changeKey,data}=await fixture();
+  state.set("a.md","different local draft");
+  await state.track("a.md","server copy");
+  settings.index={};
+  const item=state.remote[0];
+  item.pathCipher={v:0,raw:Buffer.from("a.md").toString("base64")};
+  let body={v:0,raw:Buffer.from("server copy").toString("base64")};
+  let writes=0;
+  let blocked=true;
+  let current:any={id:"vault",encrypted:false,conversion:"",box:null,hasProtectedData:false,plain:1,sealed:0,cursor:4,requireEncryption:false};
+  state.client.encryption=()=>current;
+  state.client.manifest=()=>({files:[{...item}],cursor:current.cursor});
+  state.client.urlList=()=>({downloads:[item],missing:[]});
+  state.client.fetchCipher=()=>body;
+  state.client.changeEncryption=(_:string,input:any)=>{
+    assert.ok(!JSON.stringify(input).includes("h7Vr5q"));
+    assert.equal(input.cursor,current.cursor);
+    if(input.action==="finish"){
+      assert.equal(current.conversion==="encrypt"?current.plain:current.sealed,0);
+      current={...current,encrypted:current.conversion==="encrypt",conversion:""};
+    }else current={...current,box:input.box??current.box,encrypted:true,conversion:input.action};
+    return current;
   };
-  await assert.rejects(sync(true,{preview:true}),/checked preview/);
+  state.client.putObject=(id:string,payload:any)=>{
+    assert.equal(id,item.fileId);
+    assert.equal(payload.parentRev,item.rev);
+    assert.equal(payload.conversionProof.length,43);
+    if(blocked) throw Error("interrupted");
+    writes++;
+    body=payload.contentCipher;
+    Object.assign(item,payload,{rev:item.rev+1});
+    const sealed=Number(payload.encoding==="e2ee");
+    current={...current,plain:1-sealed,sealed,hasProtectedData:true,cursor:current.cursor+1};
+    return item;
+  };
+  const apply=(action:string,password="h7Vr5q")=>changeKey(plugin,current,action,password,run);
+  await assert.rejects(apply("encrypt"),/interrupted/);
+  assert.equal(current.conversion,"encrypt");
+  blocked=false;
+  await assert.rejects(apply("encrypt","h7Vr5r"),/密码/);
+  assert.equal(writes,0);
+  const result=await apply("encrypt");
+  assert.equal(body.v,1);
+  assert.equal(current.encrypted,true);
+  assert.equal((await apply("unlock")).secret,result.secret);
+  assert.notEqual(result.secret,"h7Vr5q");
+  await assert.rejects(apply("decrypt","h7Vr5r"),/密码/);
   assert.equal(writes,1);
+  assert.equal(current.conversion,"");
+  await apply("decrypt");
+  assert.equal(writes,2);
+  assert.equal(current.encrypted,false);
+  assert.equal(body.v,0);
+  assert.equal(Buffer.from(body.raw,"base64").toString(),"server copy");
+  assert.equal(data.get("a.md")!.toString(),"different local draft");
 });

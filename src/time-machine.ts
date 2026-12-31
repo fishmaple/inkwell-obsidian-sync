@@ -1,3 +1,6 @@
+import { requestVaultPassword } from "./key-dialog";
+import { createKeyBox } from "./keybox";
+import { deriveKeys } from "../shared/src/crypto";
 import { getLanguage, Modal, Notice } from "obsidian";
 import type InkwellPlugin from "./main";
 import { openBoundClient } from "./sync";
@@ -176,17 +179,27 @@ class TimelineModal extends Modal {
 
   private async copy(ready:Source, name:string, files:FilePlan[]) {
     if (this.vaultKey!==key(this.plugin)) return;
+    const password = ready.keys || files.some(file=>file.encoding==="e2ee") ? await requestVaultPassword(this.app,name,"encrypt",files.length) : "";
+    if (password === null || this.closed || this.vaultKey !== key(this.plugin)) return;
     this.contentEl.empty();
     const progress = this.contentEl.createEl("p",{text:tr("正在新建仓库…","Creating vault…")});
     let copied = 0;
     let created = false;
     try {
-      const dest = await ready.client.ensureVault(name,!!ready.keys,true);
+      const dest = await ready.client.ensureVault(name,false,true);
       created = true;
+      let targetKeys: Source["keys"] = null;
+      if (password) {
+        const access = await createKeyBox(dest.id,password);
+        const state = await ready.client.changeEncryption(dest.id,{ action:"encrypt", cursor:0, box:access.box, proof:access.proof });
+        if (!state.encrypted || state.conversion) throw Error(tr("请检查新仓库的加密状态","Review destination encryption"));
+        dest.encrypted = true;
+        targetKeys = await deriveKeys(access.secret);
+      }
       for (const f of files.sort((a,b)=>a.size-b.size)) {
         if (this.closed || this.vaultKey!==key(this.plugin)) throw Error(tr("已停止","Stopped"));
         progress.setText(name+" · "+copied+" / "+files.length+" · "+f.path);
-        await copyFile(ready,dest,f);
+        await copyFile(ready,dest,f,targetKeys);
         copied++;
       }
       progress.setText(tr("已写入新仓库","New vault ready")+" "+name+" · "+copied);

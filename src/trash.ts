@@ -58,7 +58,7 @@ export class TrashModal extends Modal {
 
   private async label(item: TrashItem): Promise<string> {
     try {
-      const keys = this.plugin.settings.secretKey.trim().length >= 16 && this.plugin.settings.encryptNotes
+      const keys = !!this.plugin.settings.secretKey
         ? await deriveKeys(this.plugin.settings.secretKey)
         : null;
       const bytes = await openBytes(keys?.encKey ?? null, item.pathCipher, `path:${item.fileId}`);

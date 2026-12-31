@@ -5,7 +5,8 @@ import { MarkdownView, Notice, Plugin, TFile, type ObsidianProtocolData } from "
 import { clampAutoVersionLimit } from "../shared/src/history";
 import { UnsafeSyncError, SyncCancelledError, type SyncRun } from "./cancel";
 import { normalizeCheckpointRetries, type CheckpointRetry } from "./checkpoint-retry";
-import { MIN_SECRET_LENGTH } from "../shared/src/protocol";
+import type { EncryptionState } from "../shared/src/protocol";
+import type { KeyAction } from "./vault-key";
 import { SyncClient, SessionExpiredError, exchangeLogin, resolveSyncHost } from "./client";
 import { DEFAULT_MAX_FILE_BYTES, clampMaxFileBytes, clampNonNegative, clampTrashDays } from "./limits";
 import { offerGitignore } from "./gitignore-prompt";
@@ -20,7 +21,7 @@ import { DEFAULT_OBSIDIAN_CONFIG, normalizeObsidianConfig, type ObsidianConfigSe
 import { FileHistoryModal } from "./history";
 import { InkwellSettingTab, SyncSettingsModal } from "./settings";
 import { formatLiveStatus, normalizeSyncMode, passForPull, passForSync, shouldNoticePendingPull, showsPullCommand, statusBarActivatesPull, type SyncMode } from "./sync-mode";
-import { RestoreModal, clampTransferParallel, isPathSyncSelected, isSyncablePath, propagatePlugin, pushVault, restoreVault, type RestoreMode } from "./sync";
+import { changeVaultKey, RestoreModal, clampTransferParallel, isPathSyncSelected, isSyncablePath, propagatePlugin, pushVault, restoreVault, type RestoreMode } from "./sync";
 
 export interface FileIndexEntry {
   path: string;
@@ -162,6 +163,10 @@ export default class InkwellPlugin extends Plugin {
   private progressStartedAt = 0;
   private lastSyncErrorText: string | null = null;
   private syncing = false;
+  keyTag = "";
+  // Preserve an existing OS-sealed legacy credential until an explicit lock
+  // or conversion. New passwords and unwrapped keys only live in this session.
+  private legacyKeyBox?: unknown;
   private syncEpoch = 0;
   private syncAbort: AbortController | null = null;
   private cancelRequested = false;
@@ -370,6 +375,12 @@ export default class InkwellPlugin extends Plugin {
     delete rest.intervalMinutes;
     delete rest.lastSyncKind;
     this.settings = { ...structuredClone(DEFAULT_SETTINGS), ...rest, secretKey, apiToken };
+    if (!this.settings.encryptNotes || !this.settings.boundVaultId || this.settings.boundAccountId !== this.settings.accountId) {
+      this.settings.secretKey = "";
+    } else if (secretKey) {
+      const box = sealLocal(secretKey);
+      if (box.v === 1) this.legacyKeyBox = box;
+    }
     this.settings.syncLog = loadSyncLog(rest.syncLog);
     if (!hadAutoSync) this.settings.autoSync = true;
     if (!hadAutoSyncSeconds) {
@@ -459,7 +470,7 @@ export default class InkwellPlugin extends Plugin {
     const { secretKey, apiToken, ...rest } = this.settings;
     await this.saveData({
       ...rest,
-      secretKeyBox: sealLocal(secretKey),
+      secretKeyBox: this.legacyKeyBox,
       apiTokenBox: sealLocal(apiToken),
     });
   }
@@ -505,6 +516,7 @@ export default class InkwellPlugin extends Plugin {
   setAccountId(value: string): void {
     const next = value.trim();
     if (next !== this.settings.accountId) {
+      this.forgetVaultKey();
       this.clearFileIndex();
       this.settings.apiToken = "";
     }
@@ -515,6 +527,7 @@ export default class InkwellPlugin extends Plugin {
   setLogin(accountId: string, apiToken: string, displayName = "", loginCode = ""): void {
     this.settings.skipSharedLogin = !accountId.trim() && !apiToken.trim();
     const previous = this.settings.accountId;
+    if (previous !== accountId) this.forgetVaultKey();
     if (previous && previous !== accountId) this.rememberBinding(previous);
     this.settings.accountId = accountId;
     this.settings.apiToken = apiToken;
@@ -566,12 +579,10 @@ export default class InkwellPlugin extends Plugin {
     const sameLogin = (shared.accountId ?? "") === this.settings.accountId
       && (shared.apiToken ?? "") === this.settings.apiToken;
     const sameExtras = (!shared.host?.trim() || shared.host === this.settings.host)
-      && (!shared.accessToken || shared.accessToken === this.settings.accessToken)
-      && (!shared.secretKey || shared.secretKey === this.settings.secretKey);
+      && (!shared.accessToken || shared.accessToken === this.settings.accessToken);
     if (sameLogin && sameExtras) return false;
-    if (shared.host?.trim()) this.settings.host = shared.host;
+    if (shared.host?.trim() && shared.host !== this.settings.host) { this.forgetVaultKey(); this.settings.host = shared.host; }
     if (shared.accessToken) this.settings.accessToken = shared.accessToken;
-    if (shared.secretKey) this.settings.secretKey = shared.secretKey;
     const previousAccount = this.settings.accountId;
     this.setLogin(shared.accountId ?? "", shared.apiToken ?? "", shared.displayName ?? "", shared.loginCode ?? "");
     if (previousAccount && previousAccount !== this.settings.accountId) {
@@ -614,6 +625,7 @@ export default class InkwellPlugin extends Plugin {
   }
 
   clearBinding(): void {
+    this.forgetVaultKey();
     this.settings.boundVault = "";
     this.settings.boundVaultId = "";
     this.settings.boundAccountId = "";
@@ -623,8 +635,11 @@ export default class InkwellPlugin extends Plugin {
   async alignEncryptionWithRemote(known?: boolean): Promise<boolean> {
     const encrypted = known ?? await this.remoteEncrypted();
     if (this.settings.encryptNotes === encrypted) return false;
-    if (encrypted) this.clearFileIndex();
+    this.clearFileIndex();
+    this.forgetVaultKey();
+    this.settings.pendingPreview = true;
     this.settings.encryptNotes = encrypted;
+    this.rememberBinding();
     await this.saveSettings();
     return true;
   }
@@ -655,7 +670,10 @@ export default class InkwellPlugin extends Plugin {
   async bindVault(name: string, encrypted: boolean, vaultId: string): Promise<void> {
     this.cancelSync();
     const switched = this.settings.boundVaultId !== vaultId || this.settings.boundAccountId !== this.settings.accountId;
-    if (switched || this.settings.encryptNotes !== encrypted) this.clearFileIndex();
+    if (switched || this.settings.encryptNotes !== encrypted) {
+      this.forgetVaultKey();
+      this.clearFileIndex();
+    }
     if (switched) this.settings.pendingPreview = true;
     this.settings.boundVault = name;
     this.settings.boundVaultId = vaultId;
@@ -663,12 +681,50 @@ export default class InkwellPlugin extends Plugin {
     this.settings.encryptNotes = encrypted;
     this.rememberBinding();
     await this.saveSettings();
-    if (encrypted && this.settings.secretKey.trim().length < MIN_SECRET_LENGTH) new Notice(t("fillKeyThenSync"));
+    if (encrypted && !this.settings.secretKey) new Notice(t("fillKeyThenSync"));
   }
 
-  setSecret(value: string): void {
-    if (value !== this.settings.secretKey) this.clearFileIndex();
-    this.settings.secretKey = value;
+  forgetVaultKey(): void {
+    this.keyTag = "";
+    this.legacyKeyBox = undefined;
+    this.settings.secretKey = "";
+    this.verifiedFiles.clear();
+  }
+
+  async lockVaultKey() {
+    if (this.syncing) throw Error(t("syncBusy"));
+    this.forgetVaultKey();
+    await this.saveSettings();
+    this.refreshLiveStatus();
+  }
+
+  async manageVaultKey(state: EncryptionState, action: KeyAction, password: string) {
+    if (this.syncing) throw Error(t("syncBusy"));
+    if (!hasActiveBinding(this.settings) || state.id !== this.settings.boundVaultId) throw Error(t("needBind"));
+    this.syncing = true;
+    const run = this.beginSyncRun();
+    try {
+      const result = await changeVaultKey(this,state,action,password,run);
+      if (this.isRunCancelled(run) || this.settings.boundVaultId !== state.id) throw new SyncCancelledError();
+      this.forgetVaultKey();
+      this.settings.secretKey = result.secret;
+      this.keyTag = result.tag;
+      if (result.converted || this.settings.encryptNotes !== result.encrypted) {
+        this.clearFileIndex();
+        this.settings.pendingPreview = true;
+        this.settings.checkpointRetries = {};
+      }
+      this.settings.encryptNotes = result.encrypted;
+      this.rememberBinding();
+      await this.saveSettings();
+      this.lastSyncErrorText = null;
+    } finally {
+      this.endSyncRun(run);
+      this.hideProgress();
+      this.syncing = false;
+      this.refreshLiveStatus();
+      this.armEdits();
+    }
   }
 
   armLogin(host: string, state: string): void {
@@ -719,7 +775,7 @@ export default class InkwellPlugin extends Plugin {
   isUnsavedPath(path: string) { return this.edits.unsaved(path); }
 
   private canSyncEdit(): boolean {
-    return this.settings.autoSync && !this.settings.pendingPreview && !this.syncing &&
+    return this.settings.autoSync && (!this.settings.encryptNotes || !!this.settings.secretKey) && !this.settings.pendingPreview && !this.syncing &&
       navigator.onLine !== false && hasActiveBinding(this.settings);
   }
 
@@ -884,9 +940,8 @@ export default class InkwellPlugin extends Plugin {
     if (vaultHasLogin(this.settings)) return false;
     const shared = readSharedConfig().config;
     if (!shared || !vaultHasLogin(shared)) return false;
-    if (shared.host?.trim()) this.settings.host = shared.host;
+    if (shared.host?.trim() && shared.host !== this.settings.host) { this.forgetVaultKey(); this.settings.host = shared.host; }
     if (!this.settings.accessToken.trim() && shared.accessToken) this.settings.accessToken = shared.accessToken;
-    if (!this.settings.secretKey && shared.secretKey) this.setSecret(shared.secretKey);
     this.setLogin(shared.accountId ?? "", shared.apiToken ?? "", shared.displayName ?? "", shared.loginCode ?? "");
     return true;
   }
@@ -983,7 +1038,7 @@ export default class InkwellPlugin extends Plugin {
       }
     }
     const pullFirst = statusBarActivatesPull(this.settings.syncMode, this.settings.pendingPullCount);
-    this.statusBar.setText(this.settings.pendingPreview && hasActiveBinding(this.settings) ? t("reviewPending") : formatLiveStatus({
+    this.statusBar.setText(this.settings.encryptNotes && !this.settings.secretKey ? t("lockedKey") : this.settings.pendingPreview && hasActiveBinding(this.settings) ? t("reviewPending") : formatLiveStatus({
       pendingPull: pullFirst ? t("pendingPull", { n: this.settings.pendingPullCount }) : "",
       pending: t("pending", { n: pending }),
       synced: t("synced", { n: synced }),
@@ -1046,7 +1101,7 @@ export default class InkwellPlugin extends Plugin {
       this.refreshLiveStatus();
       return false;
     }
-    if (this.settings.encryptNotes && this.settings.secretKey.trim().length < MIN_SECRET_LENGTH) {
+    if (this.settings.encryptNotes && !this.settings.secretKey) {
       if (manual) new Notice(t("fillKeyThenSync"));
       this.refreshLiveStatus();
       return false;
@@ -1079,7 +1134,7 @@ export default class InkwellPlugin extends Plugin {
         this.setStatus(this.settings.lastSyncSummary || t("notSynced"), "settings");
         return true;
       }
-      if (run.preview && !this.isRunCancelled(run)) this.settings.pendingPreview = !!run.convertedRemote;
+      if (run.preview && !this.isRunCancelled(run)) this.settings.pendingPreview = false;
       // Persist the completed run with its index in the same settings write.
       const previous = this.settings.syncLog;
       record("success", summary);
@@ -1171,7 +1226,7 @@ export default class InkwellPlugin extends Plugin {
     this.refreshLiveStatus();
   }
 
-  async restoreNow(remote: { id: string; name: string }, mode: RestoreMode, folder = ""): Promise<void> {
+  async restoreNow(remote: { id: string; name: string }, mode: RestoreMode, folder = "", password = ""): Promise<void> {
     if (this.syncing) {
       new Notice(t("syncBusy"));
       return;
@@ -1179,7 +1234,7 @@ export default class InkwellPlugin extends Plugin {
     this.syncing = true;
     this.setStatus(t("restoring"));
     try {
-      const summary = await restoreVault(this, remote, mode, folder);
+      const summary = await restoreVault(this, remote, mode, folder, password);
       this.setStatus(summary);
       new Notice(summary);
     } catch (error) {

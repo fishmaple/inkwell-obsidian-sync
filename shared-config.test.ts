@@ -54,7 +54,7 @@ test("shared login fills an empty vault and leaves a configured vault alone", ()
   assert.equal(fresh.host, vaultA.host);
   assert.equal(fresh.accountId, "alice");
   assert.equal(fresh.apiToken, "token-a");
-  assert.equal(fresh.secretKey, vaultA.secretKey);
+  assert.equal(fresh.secretKey, "");
   assert.equal(fresh.accessToken, "access-a");
   assert.equal(fresh.displayName, "Alice");
 
@@ -86,7 +86,7 @@ test("applyLogin false does not copy credentials back onto a logged-out vault", 
 
 test("seed writes the first login and host, then refuses to replace either", () => {
   assert.deepEqual(mergeSharedConfig(null, login(), "seed"), null);
-  assert.deepEqual(mergeSharedConfig(null, vaultA, "seed"), login({ ...vaultA, encryptNotes: false }));
+  assert.deepEqual(mergeSharedConfig(null, vaultA, "seed"), login({ ...vaultA, secretKey:"", encryptNotes: false }));
 
   assert.equal(mergeSharedConfig(vaultA, vaultB, "seed"), null);
   assert.equal(mergeSharedConfig(login({ ...vaultA, host: "" }), vaultB, "seed"), null);
@@ -97,7 +97,7 @@ test("replace copies this vault's login and keeps a shared host when this vault 
   const replaced = mergeSharedConfig(vaultA, vaultB, "replace");
   assert.equal(replaced?.accountId, "bob");
   assert.equal(replaced?.apiToken, "token-b");
-  assert.equal(replaced?.secretKey, vaultB.secretKey);
+  assert.equal(replaced?.secretKey, "");
   assert.equal(replaced?.host, vaultB.host);
 
   const keepHost = mergeSharedConfig(vaultA, login({ ...vaultB, host: "" }), "replace");
@@ -120,5 +120,5 @@ test("shared login kind tells the settings row which action is safe", () => {
   assert.equal(sharedLoginKind(vaultA, null, true), "shared-empty");
   assert.equal(sharedLoginKind(vaultA, vaultA, true), "matches");
   assert.equal(sharedLoginKind(vaultB, vaultA, true), "differs");
-  assert.equal(sharedLoginKind(login({ ...vaultA, secretKey: "other-secret-key" }), vaultA, true), "differs");
+  assert.equal(sharedLoginKind(login({ ...vaultA, secretKey: "other-secret-key" }), vaultA, true), "matches");
 });

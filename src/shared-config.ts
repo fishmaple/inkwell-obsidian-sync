@@ -54,7 +54,6 @@ export function sharedLoginKind(
   if (vaultLogin && !sharedLogin) return "shared-empty";
   const same = vault.accountId === (shared?.accountId ?? "")
     && vault.apiToken === (shared?.apiToken ?? "")
-    && vault.secretKey === (shared?.secretKey ?? "")
     && vault.accessToken === (shared?.accessToken ?? "");
   return same ? "matches" : "differs";
 }
@@ -82,9 +81,7 @@ export function readSharedConfig(): { config: Partial<SharedSyncConfig> | null; 
     if (typeof parsed.displayName === "string") config.displayName = parsed.displayName;
     if (typeof parsed.accessToken === "string") config.accessToken = parsed.accessToken;
     const apiToken = openLocal(parsed.apiTokenBox) || (typeof parsed.apiToken === "string" ? parsed.apiToken : "");
-    const secretKey = openLocal(parsed.secretKeyBox) || (typeof parsed.secretKey === "string" ? parsed.secretKey : "");
     if (apiToken) config.apiToken = apiToken;
-    if (secretKey) config.secretKey = secretKey;
     return { config, hadPlaintext, exists: true, version };
   } catch {
     return { config: null, hadPlaintext: false, exists: false, version: 0 };
@@ -115,7 +112,6 @@ export function mergeSharedConfig(
   next.loginCode = incoming.loginCode ?? "";
   next.displayName = incoming.displayName;
   next.apiToken = incoming.apiToken;
-  next.secretKey = incoming.secretKey;
   next.accessToken = incoming.accessToken;
   return next;
 }
@@ -141,7 +137,6 @@ export function writeSharedConfig(config: SharedSyncConfig, mode: SharedWriteMod
     displayName: next.displayName,
     accessToken: next.accessToken,
     apiTokenBox: sealLocal(next.apiToken) satisfies LocalBox,
-    secretKeyBox: sealLocal(next.secretKey) satisfies LocalBox,
   };
   try {
     const fs = node();
@@ -179,7 +174,6 @@ export function applySharedConfig<T extends SharedSyncConfig>(
   if (typeof shared.loginCode === "string") settings.loginCode = shared.loginCode;
   if (typeof shared.displayName === "string") settings.displayName = shared.displayName;
   if (typeof shared.apiToken === "string") settings.apiToken = shared.apiToken;
-  if (typeof shared.secretKey === "string") settings.secretKey = shared.secretKey;
   if (typeof shared.accessToken === "string") settings.accessToken = shared.accessToken;
   return settings;
 }
@@ -191,7 +185,7 @@ function copyShared(config: Partial<SharedSyncConfig>): SharedSyncConfig {
     loginCode: typeof config.loginCode === "string" ? config.loginCode : "",
     displayName: typeof config.displayName === "string" ? config.displayName : "",
     apiToken: typeof config.apiToken === "string" ? config.apiToken : "",
-    secretKey: typeof config.secretKey === "string" ? config.secretKey : "",
+    secretKey: "", // Vault encryption material is never a device-wide login field.
     accessToken: typeof config.accessToken === "string" ? config.accessToken : "",
     encryptNotes: false,
   };

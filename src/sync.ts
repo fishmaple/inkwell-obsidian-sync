@@ -1,3 +1,6 @@
+import { createKeyBox, passwordProblem } from "./keybox";
+import { pendingSetup, verifyVaultPassword, type KeyAction } from "./vault-key";
+import type { EncryptionState, EncryptionCommand } from "../shared/src/protocol";
 import { LARGE_TRANSFER, canDelta, cleanMerge, indexPaths, logFile, safetyReasons, transferGroups } from "./sync-plan";
 import { confirmPlan, type PreviewRow } from "./preview";
 import { Bases, envelope } from "./cumulative";
@@ -299,18 +302,13 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   }
   throwIfCancelled(run);
   const remote = loaded.remote;
-  if (ready.keys && !target) {
+  if (!target) {
     const plain = [...remote.values()].filter(file => file.encoding === "plain");
-    if (plain.length) {
-      if (automatic || !run?.preview || pass === "pull") {
-        throw new UnsafeSyncError(t("guardPaused", { reasons: t("encryptPending", { n: plain.length }) }));
-      }
-      return encryptRemoteFiles(plugin, ready, loaded, run);
-    }
+    if (ready.keys && plain.length) throw new UnsafeSyncError(t("conversionPending"));
     // A converted or renamed file retains its ID. A new device must resolve
     // the authenticated path before deciding to create a second copy.
-    if (files.some(file => !ids.has(file.path))) {
-      const unknown = [...remote.values()].filter(file => !index[file.fileId]);
+    if ((ready.keys || plugin.settings.changeCursor == null) && files.some(file => !ids.has(file.path))) {
+      const unknown = [...remote.values()].filter(file => !index[file.fileId] && (ready.keys || ready.wrapped));
       await resolveRemotePaths(plugin, ready, unknown, ids, run);
     }
   }
@@ -1152,56 +1150,112 @@ async function resolveRemotePaths(
   }
 }
 
-// Marking a vault encrypted does not change existing objects. Convert only
-// the already stored bytes, as a separate, explicitly approved operation.
-// Each write keeps its file ID and checks the parent revision. An interruption
-// leaves the remaining plaintext visible to the next preview.
-async function encryptRemoteFiles(
-  plugin: InkwellPlugin, ready: ReadyClient, loaded: { remote: Map<string, RemoteFile>; cursor: number | null }, run: SyncRun,
+// The password dialog is the only entry into encryption changes. Timers,
+// previews and ordinary sync can neither start nor reverse a conversion.
+export async function changeVaultKey(
+  plugin: InkwellPlugin, state: EncryptionState, action: KeyAction, password: string, run: SyncRun,
 ) {
-  if (!ready.keys || loaded.cursor === null) throw new StalePlanError(t("planMissingCursor"));
-  const ids = new Map<string, string>();
-  const all = [...loaded.remote.values()];
-  const plain = all.filter(file => file.encoding === "plain");
-  if (plain.some(file => file.size > fileLimit(plugin))) throw new StalePlanError(t("planRestoreSize"));
-  // Verify the key against any previously converted paths before resuming.
-  await resolveRemotePaths(plugin, ready, all, ids, run);
-  const paths = new Map([...ids].map(([path, id]) => [id, path]));
-  const rows = plain.map(file => ({ action: "upload" as const, path: paths.get(file.fileId)!, size: file.size }));
-  const choice = await confirmPlan(plugin.app, ready.vaultName, rows, all.length - plain.length,
-    [t("encryptReview", { n: plain.length })], run.signal);
-  throwIfCancelled(run);
-  if (choice !== "apply") throw new SyncCancelledError();
-  const check = await ready.client.changes(ready.vaultId, loaded.cursor);
-  if (check.more || check.changes.length || check.cursor !== loaded.cursor) throw new StalePlanError(t("planVaultChanged"));
-  const plaintext = new Bases("", null);
-  let done = 0;
-  for (const group of transferGroups(plain, Math.min(50, ready.batchSize), 8 * 1024 * 1024, f => f.size)) {
+  const settings = plugin.settings;
+  const vaultId = state.id;
+  const vaultName = settings.boundVault;
+  const host = resolveSyncHost(settings.host);
+  const account = settings.accountId;
+  const token = settings.apiToken;
+  const client = new SyncClient(host,token);
+  const check = () => {
     throwIfCancelled(run);
-    const page = await ready.client.urlList(ready.vaultId, { downloads: group.map(file => file.fileId) });
-    const items = new Map(page.downloads.map(item => [item.fileId, item]));
+    if (!account || settings.boundVaultId !== vaultId || settings.accountId !== account ||
+        settings.boundAccountId !== account || settings.apiToken !== token || resolveSyncHost(settings.host) !== host) {
+      throw new SyncCancelledError();
+    }
+  };
+  check();
+  const current = await client.encryption(vaultId);
+  if (current.id !== state.id || current.conversion !== state.conversion || current.cursor !== state.cursor ||
+      current.encrypted !== state.encrypted || current.box?.guard !== state.box?.guard) {
+    throw new StalePlanError(t("planVaultChanged"));
+  }
+  check();
+  const send = (command: EncryptionCommand) => client.changeEncryption(vaultId, command, settings.accessToken);
+  if (action === "cancel-pending") {
+    if (!pendingSetup(current) || current.requireEncryption) throw Error(t("serverEncrypt"));
+    await send({action,cursor:current.cursor});
+    check();
+    return { secret:"", tag:"", encrypted:false, converted:true };
+  }
+  if (action === "unlock") {
+    if (current.conversion || pendingSetup(current)) throw Error(t("conversionPending"));
+    const unlocked = await verifyVaultPassword(client,current,password);
+    check();
+    return { secret:unlocked.secret, tag:unlocked.box?.guard ?? "", encrypted:current.encrypted, converted:false };
+  }
+  if (action === "decrypt" && current.requireEncryption) throw Error(t("serverEncrypt"));
+  if (current.conversion && current.conversion !== action) throw Error(t("conversionPending"));
+  const enabling = action === "encrypt";
+  const fresh = enabling && !current.box && !current.hasProtectedData;
+  const problem = fresh && passwordProblem(password);
+  if (problem) throw Error(t(problem));
+  const unlocked = fresh ? await createKeyBox(vaultId,password) : await verifyVaultPassword(client,current,password);
+  const access = unlocked.box ? unlocked : await createKeyBox(vaultId,password,unlocked.secret);
+  const keys = await deriveKeys(access.secret);
+  const manifest = await client.manifest(vaultId);
+  if (manifest.cursor !== current.cursor) throw new StalePlanError(t("planVaultChanged"));
+  const health = await fetchHealth(host);
+  const ready: ReadyClient = {
+    host, client, vaultId, vaultName, keys, syncTrigger:"manual",
+    batchSize: Math.max(1,Math.min(100, health.batchSize || 100)),
+    bases:new Bases(JSON.stringify([host, account, vaultId]), keys, health.syncPolicy),
+    heads:{},clockOffset:0,autoLimitFor:id=>clampAutoVersionLimit(settings.versionLimitOverrides[id] ?? settings.autoVersionLimit),
+  };
+  const converting = manifest.files.filter(file => file.encoding === (enabling ? "plain" : "e2ee"));
+  if (converting.length !== (enabling ? current.plain : current.sealed)) throw new StalePlanError(t("planVaultChanged"));
+  if (converting.some(file => file.size > fileLimit(plugin))) throw new StalePlanError(t("planRestoreSize"));
+  const ids = new Map<string,string>();
+  // Check all existing encrypted paths before any mutation, including resume.
+  await resolveRemotePaths(plugin,ready,manifest.files,ids,run);
+  const paths = new Map([...ids].map(([path, id]) => [id,path]));
+  check();
+  const started = current.conversion ? current : await send({
+    action, cursor:current.cursor, proof:access.proof, box:current.box ? undefined : access.box!,
+  });
+  check();
+  if (started.conversion) {
+    settings.pendingPreview = true;
+    await plugin.saveSettings();
+  }
+  const source = new Bases("",enabling ? null : keys);
+  const destination: ReadyClient = { ...ready, keys: enabling ? keys : null, bases:new Bases("",enabling ? keys : null,health.syncPolicy) };
+  let done = 0;
+  for (const group of transferGroups(converting, Math.min(50,ready.batchSize), 8 * 1024 * 1024, f=>f.size)) {
+    check();
+    const page = await client.urlList(vaultId,{ downloads:group.map(file=>file.fileId) });
+    const items = new Map(page.downloads.map(item=>[item.fileId,item]));
     for (const file of group) {
-      throwIfCancelled(run);
+      check();
       const path = paths.get(file.fileId)!;
       const item = items.get(file.fileId);
-      if (!item || item.encoding !== "plain" || item.rev !== file.rev || item.contentMac !== file.contentMac ||
-          item.size !== file.size || await storedPath(plugin, ready, item) !== path) {
+      if (!item || item.encoding !== file.encoding || item.rev !== file.rev || item.contentMac !== file.contentMac ||
+          item.size !== file.size || await storedPath(plugin,ready,item) !== path) {
         throw new StalePlanError(t("planRemoteChanged"));
       }
-      const bytes = await plaintext.materialize(item, () => ready.client.fetchCipher(item.url, item.sha256), false);
-      const mac = await fingerprint(ready, bytes);
-      throwIfCancelled(run);
-      await putFile(ready, file.fileId, path, bytes, mac, "e2ee", file.mtime, item.rev);
-      logFile(run.files, "upload", path, bytes.length);
-      plugin.showProgress(t("syncProgress", { done: ++done, total: plain.length }));
+      const bytes = await source.materialize(item,()=>client.fetchCipher(item.url,item.sha256),false);
+      const mac = await fingerprint(destination,bytes);
+      check();
+      await putFile(destination,file.fileId,path,bytes,mac,enabling ? "e2ee" : "plain",file.mtime,item.rev,false,access.proof);
+      // No plaintext snapshot or patch from before the conversion should survive.
+      await ready.bases.forget(file.fileId);
+      plugin.showProgress(t("syncProgress",{done:++done,total:converting.length}));
     }
   }
-  throwIfCancelled(run);
-  for (const file of plain) delete plugin.settings.index[file.fileId];
-  plugin.settings.changeCursor = null;
-  run.convertedRemote = true;
-  plugin.settings.lastSyncSummary = t("encryptDone", { n: done });
-  return plugin.settings.lastSyncSummary;
+  check();
+  if (started.conversion) {
+    const tip = await client.encryption(vaultId);
+    check();
+    if (tip.conversion !== action || tip.box?.guard !== access.box?.guard) throw Error(t("planVaultChanged"));
+    await send({action:"finish",cursor:tip.cursor,proof:access.proof});
+  }
+  check();
+  return { secret:enabling ? access.secret : "", tag:enabling ? access.box!.guard : "", encrypted:enabling, converted:true };
 }
 
 async function loadRemote(plugin: InkwellPlugin, ready: ReadyClient, targetId?:string): Promise<{ remote: Map<string, RemoteFile>; cursor: number | null }> {
@@ -1330,12 +1384,16 @@ async function putFile(
   mtime: number,
   parentRev: number | null,
   renamed = false,
+  conversionProof?: string,
 ): Promise<PutResult> {
   const contentCipher = ready.keys
     ? await sealBytes(ready.keys.encKey, plain, bodyAad(fileId), true)
     : { v: 0 as const, raw: bytesToBase64(plain) };
-  const history = await historyUpload(ready, fileId, plain, parentRev, path);
+  const history: Awaited<ReturnType<typeof historyUpload>> = conversionProof
+    ? {syncTrigger:"manual", autoLimit:ready.autoLimitFor(fileId), historyKind:"checkpoint"}
+    : await historyUpload(ready, fileId, plain, parentRev, path);
   const result = await ready.client.putObject(fileId, {
+    conversionProof,
     vault: ready.vaultName,
     vaultId: ready.vaultId,
     pathCipher: ready.keys
@@ -1351,6 +1409,7 @@ async function putFile(
     encoding,
     parentRev,
   }, history, isInlineObsidianConfigPath(path), ready.bases.policy);
+  if (conversionProof) return result;
   if (canDelta(path)) await ready.bases.save(fileId, mac, plain, contentCipher);
   else await ready.bases.forget(fileId);
   if (history.historyKind === "delta" && result.historyKind !== "checkpoint" && result.flush?.due && result.rev > 0) {
@@ -2058,6 +2117,7 @@ export async function restoreVault(
   remote: { id: string; name: string },
   mode: RestoreMode,
   folder = "",
+  password = "",
 ): Promise<string> {
   const token = plugin.settings.apiToken.trim();
   if (!token) throw new Error(t("needLogin"));
@@ -2066,10 +2126,13 @@ export async function restoreVault(
   if (!vaultName || !vaultId) throw new Error(t("needBind"));
   const host = resolveSyncHost(plugin.settings.host);
   const client = new SyncClient(host, token, (seconds) => plugin.setStatus(t("retrying", { n: seconds })));
+  const state = await client.encryption(vaultId);
+  if (state.conversion || pendingSetup(state)) throw Error(t("conversionPending"));
+  const unlocked = state.encrypted ? await verifyVaultPassword(client,state,password) : null;
+  const keys = unlocked ? await deriveKeys(unlocked.secret) : null;
   const manifest = await client.manifest(vaultId);
-  const needsKey = manifest.files.some((file) => file.encoding === "e2ee");
-  if (needsKey && plugin.settings.secretKey.trim().length < MIN_SECRET_LENGTH) throw new Error(t("needSecret"));
-  const keys = needsKey ? await deriveKeys(requireSecret(plugin.settings.secretKey)) : null;
+  if (manifest.cursor !== state.cursor) throw Error(t("planVaultChanged"));
+  const needsKey = state.encrypted;
   const destination = mode === "create" ? prepareRestoreFolder(plugin, folder) : "";
   const written: Array<{ path: string; fileId: string; contentMac: string; encoding: Encoding; rev: number }> = [];
   let restored = 0;
@@ -2106,6 +2169,11 @@ export async function restoreVault(
   }
   if (mode === "overwrite") {
     await plugin.bindVault(vaultName, needsKey, vaultId);
+    if (unlocked) {
+      plugin.forgetVaultKey();
+      plugin.settings.secretKey = unlocked.secret;
+      plugin.keyTag = unlocked.box?.guard ?? "";
+    }
     const index = { ...plugin.settings.index };
     const syncedAt = Date.now();
     for (const item of written) {
@@ -2265,7 +2333,7 @@ export class RestoreModal extends Modal {
     this.keyBox.createEl("div", { text: t("restoreKey") });
     this.keyBox.createEl("p", { text: t("restoreKeyDesc"), cls: "inkwell-status-line" });
     this.keyInput = this.keyBox.createEl("input", { type: "password" });
-    this.keyInput.value = this.plugin.settings.secretKey;
+    this.keyInput.autocomplete = "off";
     this.refreshKey();
     const actions = this.contentEl.createDiv({ cls: "inkwell-actions" });
     const overwrite = actions.createEl("button", { text: t("overwrite"), cls: "mod-warning" });
@@ -2279,18 +2347,17 @@ export class RestoreModal extends Modal {
   private refreshKey(): void {
     const vault = this.vaults.find((item) => item.id === this.selected);
     if (!this.keyBox) return;
+    if (this.keyInput) this.keyInput.value = "";
     this.keyBox.style.display = vault?.encrypted ? "" : "none";
   }
 
   private async applyKey(remote: VaultStat): Promise<boolean> {
     if (!remote.encrypted) return true;
     const key = this.keyInput?.value.trim() ?? "";
-    if (key.length < MIN_SECRET_LENGTH) {
+    if (!key) {
       new Notice(t("needSecret"));
       return false;
     }
-    this.plugin.setSecret(key);
-    await this.plugin.saveSettings();
     return true;
   }
 
@@ -2315,14 +2382,21 @@ export class RestoreModal extends Modal {
       const ok = await confirmOverwrite(this.app);
       if (!ok) return;
     }
+    const password = this.keyInput?.value ?? "";
     this.close();
-    void this.plugin.restoreNow(remote, "create", folder);
+    void this.plugin.restoreNow(remote, "create", folder, password);
   }
 
   private async finish(remote: VaultStat, mode: RestoreMode): Promise<void> {
     if (!await this.applyKey(remote)) return;
+    const password = this.keyInput?.value ?? "";
     this.close();
-    void this.plugin.restoreNow(remote, mode);
+    void this.plugin.restoreNow(remote, mode, "", password);
+  }
+
+  onClose() {
+    if (this.keyInput) this.keyInput.value = "";
+    this.keyInput = null;
   }
 }
 
@@ -2369,6 +2443,8 @@ async function checkChanges(plugin: InkwellPlugin, client: SyncClient, host: str
 
 export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto" | "manual" = "manual", run?: SyncRun): Promise<{
   poll?: Poll;
+  wrapped?: boolean;
+  historyKeys?: Awaited<ReturnType<typeof deriveKeys>> | null;
   host: string;
   client: SyncClient;
   keys: Awaited<ReturnType<typeof deriveKeys>> | null;
@@ -2392,7 +2468,11 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
   const client = new SyncClient(host, token, (seconds) => plugin.setStatus(t("retrying", { n: seconds })));
   const poll = syncTrigger === "auto" && run && !run.preview && !run.targetPath
     ? await checkChanges(plugin, client, host, run) : undefined;
-  await plugin.alignEncryptionWithRemote(poll?.state.encrypted);
+  const info = poll ? undefined : await client.encryption(vaultId);
+  const tag = poll?.state.keyTag ?? info?.box?.guard;
+  if (poll?.state.conversion || info?.conversion) throw new UnsafeSyncError(t("conversionPending"));
+  if (await plugin.alignEncryptionWithRemote(poll?.state.encrypted ?? info?.encrypted)) throw new UnsafeSyncError(t("keyModeChanged"));
+  if (plugin.settings.encryptNotes && (tag ?? "") !== (plugin.keyTag ?? "")) throw new UnsafeSyncError(t("needSecret"));
   throwIfCancelled(run);
   if (poll && !plugin.settings.encryptNotes && poll.state.requireEncryption) throw new Error(t("serverEncrypt"));
   const health = poll?.state ?? await fetchHealth(host).catch(() => undefined);
@@ -2403,6 +2483,9 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
     host,
     client,
     poll,
+    wrapped:!!tag,
+    historyKeys: !keys && syncTrigger==="manual" && tag && tag===plugin.keyTag && plugin.settings.secretKey
+      ? await deriveKeys(plugin.settings.secretKey) : keys,
     keys,
     vaultName,
     vaultId,
@@ -2434,6 +2517,9 @@ function writeBoundSettings(dest: string, boundVault: string, boundVaultId: stri
   } catch {
     current = {};
   }
+  // A restored vault must be unlocked explicitly in its own context.
+  delete current.secretKey;
+  delete current.secretKeyBox;
   current.boundVault = boundVault;
   current.boundVaultId = boundVaultId;
   current.boundAccountId = accountId;

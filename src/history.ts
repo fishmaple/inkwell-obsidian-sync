@@ -31,6 +31,7 @@ export class FileHistoryModal extends Modal {
   private vaultId = "";
   private vaultName = "";
   private keys: Awaited<ReturnType<typeof openBoundClient>>["keys"] = null;
+  private readKeys: Awaited<ReturnType<typeof openBoundClient>>["keys"] = null;
 
   constructor(app: App, private readonly plugin: InkwellPlugin) {
     super(app);
@@ -58,9 +59,11 @@ export class FileHistoryModal extends Modal {
       this.vaultId = ready.vaultId;
       this.vaultName = ready.vaultName;
       this.keys = ready.keys;
-      this.fileId = ready.keys
+      this.readKeys = ready.historyKeys ?? ready.keys;
+      const tracked = Object.entries(this.plugin.settings.index).find(([,entry])=>entry.path === file.path);
+      this.fileId = tracked?.[0] ?? (ready.keys
         ? await fileIdForPath(ready.keys.idKey, file.path, ready.vaultName)
-        : await plainFileId(ready.vaultName, file.path);
+        : await plainFileId(ready.vaultName, file.path));
       const listed = await ready.client.listVersions(this.fileId, ready.vaultId);
       this.versions = listed.versions;
       this.retention = listed.retention;
@@ -316,17 +319,17 @@ export class FileHistoryModal extends Modal {
         bytes = applyPatch(bytes, await this.openPatch(versionId));
       }
     }
-    const mac = this.keys ? await contentMac(this.keys.idKey, bytes) : await plainMac(bytes);
+    const mac = version.encoding === "e2ee" && this.readKeys ? await contentMac(this.readKeys.idKey, bytes) : await plainMac(bytes);
     if (mac !== version.contentMac) throw new Error(t("historyFailed"));
     return bytes;
   }
 
   private async openBody(versionId: string): Promise<Uint8Array> {
-    return openBytes(this.keys?.encKey ?? null, await this.fetchVersion(versionId), bodyAad(this.fileId));
+    return openBytes(this.readKeys?.encKey ?? null, await this.fetchVersion(versionId), bodyAad(this.fileId));
   }
 
   private async openPatch(versionId: string): Promise<Uint8Array> {
-    return openBytes(this.keys?.encKey ?? null, await this.fetchVersion(versionId), patchAad(this.fileId));
+    return openBytes(this.readKeys?.encKey ?? null, await this.fetchVersion(versionId), patchAad(this.fileId));
   }
 
   private async fetchVersion(versionId: string): Promise<PayloadCipher> {

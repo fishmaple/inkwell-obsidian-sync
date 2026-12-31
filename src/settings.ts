@@ -1,3 +1,5 @@
+import { requestVaultPassword, type PasswordPurpose } from "./key-dialog";
+import { pendingSetup, type KeyAction } from "./vault-key";
 import { openTimeMachine, openDuplicates } from "./time-machine";
 import { countFiles } from "../shared/src/counts";
 import { Modal, Notice, PluginSettingTab, Setting, setIcon, type App } from "obsidian";
@@ -21,7 +23,6 @@ import { DEFAULT_OBSIDIAN_CONFIG, type ObsidianConfigCategory, type ObsidianConf
 import type InkwellPlugin from "./main";
 
 export class InkwellSettingTab extends PluginSettingTab {
-  private keyInput: HTMLInputElement | null = null;
   private statusEl: HTMLElement | null = null;
   private progressEl: HTMLElement | null = null;
   private progressTimer: number | null = null;
@@ -30,6 +31,67 @@ export class InkwellSettingTab extends PluginSettingTab {
 
   constructor(private readonly plugin: InkwellPlugin) {
     super(plugin.app, plugin);
+  }
+
+  private async renderEncryption(row:Setting) {
+    const plugin = this.plugin;
+    const settings = plugin.settings;
+    const id = settings.boundVaultId;
+    const account = settings.accountId;
+    const host = settings.host;
+    const current = () => settings.boundVaultId===id && settings.accountId===account && settings.host===host && row.settingEl.isConnected;
+    if (!hasActiveBinding(settings) || !settings.apiToken) {
+      row.setDesc(t("encryptNeedsBind"));
+      return;
+    }
+    const button = (label:string, task:()=>Promise<void>) => row.addButton(b => {
+      b.setButtonText(label).onClick(async()=>{
+        if (!current() || plugin.isSyncing()) { new Notice(t("syncBusy")); return; }
+        b.setDisabled(true);
+        try { await task(); }
+        catch (error) { new Notice(error instanceof Error ? error.message : t("syncFailed"),10000); }
+        finally { if (current()) this.display(); }
+      });
+    });
+    try {
+      const state = await new SyncClient(resolveSyncHost(host),settings.apiToken).encryption(id);
+      if (!current() || state.id!==id) return;
+      const request = (action:KeyAction, purpose:PasswordPurpose, label:string) => button(label,async()=>{
+        const password = await requestVaultPassword(this.app,settings.boundVault,purpose,action==="encrypt" ? state.plain : state.sealed);
+        if (password===null || !current()) return;
+        await plugin.manageVaultKey(state,action,password);
+        new Notice(t(action==="unlock" ? "keyUnlocked" : "keyChanged"),8000);
+      });
+      if (state.conversion) {
+        row.setDesc(t("conversionPending"));
+        if (state.conversion==="encrypt") request("encrypt","resume-encrypt",t("resumeEncrypt"));
+        else request("decrypt","decrypt",t("decryptVault"));
+        return;
+      }
+      if (pendingSetup(state)) {
+        row.setDesc(t("conversionPending"));
+        request("encrypt","encrypt",t("encryptTitle"));
+        if (!state.requireEncryption) request("cancel-pending","cancel-pending",t("cancelPending"));
+        return;
+      }
+      const unlocked = !!settings.secretKey && plugin.keyTag===(state.box?.guard ?? "");
+      if (state.encrypted || state.box) {
+        if (unlocked) button(t("lockKey"),async()=>{
+          await plugin.lockVaultKey();
+          new Notice(t("keyLockDone"));
+        });
+        else request("unlock","unlock",t(state.encrypted ? "unlockKey" : "keyHistory"));
+      }
+      if (!state.encrypted) {
+        row.setDesc(t("encryptDesc"));
+        request("encrypt",state.box ? "reencrypt" : "encrypt",t("encryptTitle"));
+      } else {
+        row.setDesc(t(unlocked ? "encryptOn" : "lockedKey"));
+        if (!state.requireEncryption) request("decrypt","decrypt",t("decryptVault"));
+      }
+    } catch (error) {
+      if (current()) row.setDesc(error instanceof Error ? error.message : t("syncFailed"));
+    }
   }
 
   display(): void {
@@ -73,6 +135,7 @@ export class InkwellSettingTab extends PluginSettingTab {
         const nextHost = next === "business" ? BUSINESS_SERVER_HOST : hostForServerKind(next, this.plugin.settings.selfHostedHost);
         if (nextHost !== previousHost) this.clearLoginForHostChange();
         this.plugin.settings.serverKind = next;
+        if (this.plugin.settings.host !== nextHost) this.plugin.forgetVaultKey();
         this.plugin.settings.host = nextHost;
         await this.plugin.saveSettings();
         this.display();
@@ -88,6 +151,7 @@ export class InkwellSettingTab extends PluginSettingTab {
         text.setPlaceholder("https://sync.example.com")
           .setValue(this.plugin.settings.host)
           .onChange(async (value) => {
+            if (this.plugin.settings.host !== value.trim()) this.plugin.forgetVaultKey();
             this.plugin.settings.host = value.trim();
             this.plugin.settings.selfHostedHost = this.plugin.settings.host;
             await this.plugin.saveSettings();
@@ -125,81 +189,7 @@ export class InkwellSettingTab extends PluginSettingTab {
       void this.refreshProfile();
     }
 
-    const encrypt = new Setting(containerEl)
-      .setName(t("encrypt"))
-      .setDesc(this.plugin.settings.encryptNotes ? t("encryptOn") : t("encryptDesc"));
-    if (this.plugin.settings.encryptNotes) {
-      encrypt.addText((text) => {
-        text.inputEl.type = "password";
-        this.keyInput = text.inputEl;
-        text.setPlaceholder(t("secret"))
-          .setValue(this.plugin.settings.secretKey)
-          .onChange(async (value) => {
-            const previous = this.plugin.settings.secretKey;
-            this.plugin.setSecret(value);
-            await this.plugin.saveSettings();
-            this.plugin.refreshLiveStatus();
-            if (previous.trim().length < 16 && value.trim().length >= 16 && this.plugin.settings.boundVault) {
-              void this.plugin.syncNow(true);
-            }
-          });
-      });
-      encrypt.addButton((button) => {
-        button.setButtonText(t("generate")).onClick(async () => {
-          const secret = randomSecret();
-          if (this.keyInput) {
-            this.keyInput.type = "text";
-            this.keyInput.value = secret;
-          }
-          this.plugin.setSecret(secret);
-          await this.plugin.saveSettings();
-          this.plugin.refreshLiveStatus();
-          await navigator.clipboard.writeText(secret).catch(() => undefined);
-          new Notice(t("generated"), 10000);
-          if (this.plugin.settings.boundVault) void this.plugin.syncNow(true);
-        });
-      });
-      encrypt.addButton((button) => {
-        button.setButtonText(t("show")).onClick(() => {
-          if (!this.keyInput) return;
-          const hidden = this.keyInput.type === "password";
-          this.keyInput.type = hidden ? "text" : "password";
-          button.setButtonText(hidden ? t("hide") : t("show"));
-        });
-      });
-    }
-    encrypt.addToggle((toggle) => {
-      toggle.setValue(this.plugin.settings.encryptNotes).onChange(async (value) => {
-        if (!value) {
-          if (this.plugin.settings.encryptNotes) {
-            toggle.setValue(true);
-            new Notice(t("encryptLocked"));
-          }
-          return;
-        }
-        if (!hasActiveBinding(this.plugin.settings)) {
-          toggle.setValue(false);
-          new Notice(t("encryptNeedsBind"));
-          return;
-        }
-        if (this.plugin.settings.encryptNotes) return;
-        const ok = await confirmEncrypt(this.app);
-        if (!ok) {
-          toggle.setValue(false);
-          return;
-        }
-        await new SyncClient(resolveSyncHost(this.plugin.settings.host), this.plugin.settings.apiToken).ensureVault(this.plugin.settings.boundVault, true);
-        this.plugin.settings.encryptNotes = true;
-        this.plugin.clearFileIndex();
-        await this.plugin.saveSettings();
-        this.display();
-        if (this.plugin.settings.secretKey.trim().length >= 16 && this.plugin.settings.boundVault) {
-          void this.plugin.syncNow(true);
-        } else {
-          new Notice(t("fillKeyThenSync"));
-        }
-      });
-    });
+    void this.renderEncryption(new Setting(containerEl).setName(t("encrypt")).setDesc(t("encryptDesc")));
 
     new Setting(containerEl)
       .setName(t("syncLog"))
@@ -455,6 +445,7 @@ export class InkwellSettingTab extends PluginSettingTab {
     this.plugin.settings.accountId = "";
     this.plugin.settings.loginCode = "";
     this.plugin.settings.displayName = "";
+    this.plugin.forgetVaultKey();
     this.plugin.settings.encryptNotes = false;
     this.plugin.publishDeviceLogin();
     await this.plugin.saveSettings();
@@ -513,6 +504,7 @@ export class InkwellSettingTab extends PluginSettingTab {
     this.plugin.settings.loginCode = "";
     this.plugin.settings.displayName = "";
     this.plugin.settings.boundAccountId = "";
+    this.plugin.forgetVaultKey();
     this.plugin.settings.encryptNotes = false;
     this.plugin.settings.skipSharedLogin = true;
     this.plugin.publishDeviceLogin();
@@ -558,13 +550,6 @@ function formatSyncTime(ms: number): string {
   const date = new Date(ms);
   const pad = (part: number) => String(part).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function confirmEncrypt(app: App): Promise<boolean> {
-  return new Promise((resolve) => {
-    const modal = new EncryptWarning(app, resolve);
-    modal.open();
-  });
 }
 
 function numberSetting(
@@ -1438,38 +1423,6 @@ class LogoutConfirm extends Modal {
     this.contentEl.createEl("p", { text: t("logoutBody") });
     const row = this.contentEl.createDiv({ cls: "inkwell-actions" });
     const ok = row.createEl("button", { text: t("logout"), cls: "mod-warning" });
-    ok.onclick = () => this.finish(true);
-    const cancel = row.createEl("button", { text: t("cancel") });
-    cancel.onclick = () => this.finish(false);
-  }
-
-  onClose(): void {
-    this.finish(false);
-  }
-
-  private finish(ok: boolean): void {
-    if (this.settled) return;
-    this.settled = true;
-    this.choose(ok);
-    this.close();
-  }
-}
-
-class EncryptWarning extends Modal {
-  private settled = false;
-
-  constructor(app: App, private readonly choose: (ok: boolean) => void) {
-    super(app);
-  }
-
-  onOpen(): void {
-    this.titleEl.setText(t("encryptTitle"));
-    this.contentEl.createEl("p", { text: t("encryptWarn") });
-    const list = this.contentEl.createEl("ol");
-    list.createEl("li", { text: t("losePreview") });
-    list.createEl("li", { text: t("loseShare") });
-    const row = this.contentEl.createDiv({ cls: "inkwell-actions" });
-    const ok = row.createEl("button", { text: t("encryptContinue"), cls: "mod-warning" });
     ok.onclick = () => this.finish(true);
     const cancel = row.createEl("button", { text: t("cancel") });
     cancel.onclick = () => this.finish(false);

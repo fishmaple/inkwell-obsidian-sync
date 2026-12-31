@@ -515,3 +515,21 @@
 
 .inkwell-log-success { color: var(--text-success); }
 .inkwell-log-failed { color: var(--text-error); }
+
+.inkwell-password .inkwell-key-risk {
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border: 1px solid var(--text-error);
+  border-left-width: 4px;
+  border-radius: var(--radius-m);
+  background: var(--background-modifier-error-hover);
+  line-height: 1.6;
+}
+.inkwell-key-risk strong {display:block;color:var(--text-error);font-weight:var(--font-bold);margin-bottom:6px}
+.inkwell-key-risk div,.inkwell-key-ack {font-size:var(--font-ui-small)}
+.inkwell-password-field {display:grid;gap:6px;margin:12px 0 6px}
+.inkwell-password-field input {width:100%}
+.inkwell-key-ack {display:flex;gap:8px;align-items:flex-start;margin:16px 0 8px;line-height:1.5}
+.inkwell-key-ack input {flex-shrink:0;margin-top:2px}
+.inkwell-password-error {color:var(--text-error);font-size:var(--font-ui-small);min-height:1.4em}
+.inkwell-password .inkwell-actions {flex-wrap:wrap}

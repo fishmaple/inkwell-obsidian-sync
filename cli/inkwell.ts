@@ -1,3 +1,5 @@
+import { unlockKeyBox } from "../src/keybox";
+import type { EncryptionState } from "../shared/src/protocol";
 import { readFile, writeFile, stat, mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +8,7 @@ import { bodyAad, patchAad, applyPatch } from "../shared/src/patch";
 import { MIN_SECRET_LENGTH, MAX_FILE_BYTES, type PayloadCipher, type Encoding } from "../shared/src/protocol";
 import { canDelta } from "../src/sync-plan";
 
-const help = `Inkwell 0.4.2-beta.1 · Node 22+
+const help = `Inkwell 0.4.2-beta.2 · Node 22+
 Set INKWELL_URL, then login or supply INKWELL_TOKEN. Use INKWELL_VAULT and
 INKWELL_SECRET (encrypted vault only). Never pass credentials as arguments.
 login (INKWELL_CODE + INKWELL_LOGIN_KEY, or single-user INKWELL_ACCESS_TOKEN)
@@ -84,7 +86,11 @@ async function run() {
   if (!vault) throw Error("Set INKWELL_VAULT to a vault ID or name");
   const secret=env.INKWELL_SECRET?.trim()??"";
   if (vault.encrypted && secret.length<MIN_SECRET_LENGTH) throw Error("Set INKWELL_SECRET locally for this encrypted vault");
-  const keys=vault.encrypted?await deriveKeys(secret):null;
+  const state=await api<EncryptionState>("/vaults/"+encodeURIComponent(vault.id)+"/encryption");
+  if (state.conversion || state.encrypted!==vault.encrypted) throw Error("Finish the vault conversion in Obsidian first");
+  const key = state.encrypted && state.box ? (await unlockKeyBox(vault.id,secret,state.box)
+    .catch(()=>{throw Error("Cannot unlock this vault with INKWELL_SECRET");})).secret : secret;
+  const keys=vault.encrypted?await deriveKeys(key):null;
   const fingerprint=(bytes:Uint8Array)=>keys?contentMac(keys.idKey,bytes):plainMac(bytes);
   const seal=(bytes:Uint8Array,aad:string):Promise<PayloadCipher>=>keys?encryptBytes(keys.encKey,bytes,aad):
     Promise.resolve({v:0,raw:Buffer.from(bytes).toString("base64")});
