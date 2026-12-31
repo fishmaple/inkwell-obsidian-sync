@@ -1,4 +1,4 @@
-import { requestVaultPassword, type PasswordPurpose } from "./key-dialog";
+import { passwordDialogTitle, requestVaultPassword, type PasswordPurpose } from "./key-dialog";
 import { pendingSetup, type KeyAction } from "./vault-key";
 import { openTimeMachine, openDuplicates } from "./time-machine";
 import { countFiles } from "../shared/src/counts";
@@ -46,7 +46,7 @@ export class InkwellSettingTab extends PluginSettingTab {
     }
     const button = (label:string, task:()=>Promise<void>) => row.addButton(b => {
       b.setButtonText(label).onClick(async()=>{
-        if (!current() || plugin.isSyncing()) { new Notice(t("syncBusy")); return; }
+        if (!current() || plugin.isBusy()) { new Notice(t("syncBusy")); return; }
         b.setDisabled(true);
         try { await task(); }
         catch (error) { new Notice(error instanceof Error ? error.message : t("syncFailed"),10000); }
@@ -56,22 +56,22 @@ export class InkwellSettingTab extends PluginSettingTab {
     try {
       const state = await new SyncClient(resolveSyncHost(host),settings.apiToken).encryption(id);
       if (!current() || state.id!==id) return;
-      const request = (action:KeyAction, purpose:PasswordPurpose, label:string) => button(label,async()=>{
+      const request = (action:KeyAction, purpose:PasswordPurpose) => button(passwordDialogTitle(purpose),async()=>{
         const password = await requestVaultPassword(this.app,settings.boundVault,purpose,action==="encrypt" ? state.plain : state.sealed);
         if (password===null || !current()) return;
         await plugin.manageVaultKey(state,action,password);
-        new Notice(t(action==="unlock" ? "keyUnlocked" : "keyChanged"),8000);
+        new Notice(t(action==="unlock" ? "keyUnlocked" : action==="decrypt" ? "encryptionRemoved" : "keyChanged"),8000);
       });
       if (state.conversion) {
         row.setDesc(t("conversionPending"));
-        if (state.conversion==="encrypt") request("encrypt","resume-encrypt",t("resumeEncrypt"));
-        else request("decrypt","decrypt",t("decryptVault"));
+        if (state.conversion==="encrypt") request("encrypt","resume-encrypt");
+        else request("decrypt","resume-removal");
         return;
       }
       if (pendingSetup(state)) {
         row.setDesc(t("conversionPending"));
-        request("encrypt","encrypt",t("encryptTitle"));
-        if (!state.requireEncryption) request("cancel-pending","cancel-pending",t("cancelPending"));
+        request("encrypt","encrypt");
+        if (!state.requireEncryption) request("cancel-pending","cancel-pending");
         return;
       }
       const unlocked = !!settings.secretKey && plugin.keyTag===(state.box?.guard ?? "");
@@ -80,14 +80,14 @@ export class InkwellSettingTab extends PluginSettingTab {
           await plugin.lockVaultKey();
           new Notice(t("keyLockDone"));
         });
-        else request("unlock","unlock",t(state.encrypted ? "unlockKey" : "keyHistory"));
+        else request("unlock",state.encrypted ? "unlock" : "unlock-history");
       }
       if (!state.encrypted) {
         row.setDesc(t("encryptDesc"));
-        request("encrypt",state.box ? "reencrypt" : "encrypt",t("encryptTitle"));
+        request("encrypt",state.box ? "reencrypt" : "encrypt");
       } else {
         row.setDesc(t(unlocked ? "encryptOn" : "lockedKey"));
-        if (!state.requireEncryption) request("decrypt","decrypt",t("decryptVault"));
+        if (!state.requireEncryption) request("decrypt","remove-encryption");
       }
     } catch (error) {
       if (current()) row.setDesc(error instanceof Error ? error.message : t("syncFailed"));
@@ -394,7 +394,6 @@ export class InkwellSettingTab extends PluginSettingTab {
     this.plugin.onStatus = undefined;
     this.plugin.onProgress = undefined;
     this.plugin.onAccountFilled = undefined;
-    this.plugin.onSyncMeta = undefined;
     super.hide();
   }
 

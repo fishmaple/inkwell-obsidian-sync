@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { SyncFileRecord } from "./src/sync-log";
+import { loadSyncHistory, type SyncFileRecord, type SyncRecord } from "./src/sync-log";
 import { canDelta, cleanMerge, indexPaths, logFile, safetyReasons, transferGroups } from "./src/sync-plan";
 
 test("unusual delete volume, complete wipes, zero-byte overwrites and configured limits pause sync", () => {
@@ -58,7 +58,10 @@ import { allSuffixes } from "./src/file-kinds";
 import { DEFAULT_OBSIDIAN_CONFIG } from "./src/obsidian-config";
 
 const runtime = build({
-  entryPoints: ["src/sync.ts"],
+  stdin: {
+    contents: 'export * from "./src/sync"; export {default as InkwellPlugin} from "./src/main"',
+    resolveDir: process.cwd(),
+  },
   bundle: true,
   write: false,
   platform: "node",
@@ -74,13 +77,15 @@ const runtime = build({
         }));
         ctx.onLoad({ filter: /.*/, namespace: "fixture" }, (args) => {
           const stubs: Record<string, string> = {
-            obsidian: `export class TFile{};mock.TFile=TFile;export class Modal{};export class Notice{};export class FileSystemAdapter{};export const getLanguage=()=>mock.lang??"zh"`,
-            "./client": `export class SyncClient{constructor(){return mock.client}}
+            obsidian: `export class TFile{};mock.TFile=TFile;export class Modal{};export class Notice{constructor(text){mock.notices.push(text)}};
+          export class Plugin{};export class MarkdownView{};export class PluginSettingTab{};export class Setting{};export const setIcon=()=>{};
+          export class FileSystemAdapter{};export const getLanguage=()=>mock.lang??"zh"`,
+            "./client": `export class SyncClient{constructor(){return mock.client}};export class DuplicateVaultError extends Error{};export const exchangeLogin=()=>{};
           export const resolveSyncHost=x=>x, fetchBootstrap=async()=>{mock.calls.push("bootstrap"); return {}}, fetchHealth=async()=>{mock.calls.push("health"); return {syncPolicy:mock.policy}},
           sha256Hex=()=>"", includeCheckpoint=()=>true,openExternal=()=>{};export class SyncConflictError extends Error{};export class SessionExpiredError extends Error{}`,
             "./conflict": `export const askConflict=(_,view)=>{mock.question=view.kind;return {action:"skip"}}`,
             "./preview": `export const confirmPlan=(...args)=>mock.confirm(...args)`,
-            "./time-machine": `export const saveRestorePoint=(_,name,required)=>{if(required && mock.pointFailure) throw Error("cannot bookmark"); mock.point=true}`,
+            "./time-machine": `export const openTimeMachine=()=>{},openDuplicates=()=>{},saveRestorePoint=(_,name,required)=>{if(required && mock.pointFailure) throw Error("cannot bookmark"); mock.point=true}`,
           };
           return { contents: stubs[args.path] };
         });
@@ -95,6 +100,7 @@ async function fixture() {
     metadata: 0,
     applied: [],
     calls: [],
+    notices: [],
     preview: [],
     read: [],
     remote: [],
@@ -107,7 +113,7 @@ async function fixture() {
     },
   };
   const module = { exports: {} as any };
-  new Function("module", "mock", (await runtime).outputFiles[0].text)(module, state);
+  new Function("module", "mock", "window", "navigator", (await runtime).outputFiles[0].text)(module, state, globalThis, {onLine:true});
   state.client = {
     encryption() {
       state.calls.push("encryption");
@@ -175,6 +181,7 @@ async function fixture() {
     settings,
     alignEncryptionWithRemote(known?:boolean) { if (known===undefined) state.calls.push("vaults"); },
     saveSettings:async()=>{},
+    markClean() {},
     verifiedFiles: new Map(),
     showProgress() {},
     isEditingPath() {
@@ -227,6 +234,16 @@ async function fixture() {
     data,
     settings,
     plugin,
+    main() {
+      const instance = new module.exports.InkwellPlugin();
+      Object.assign(instance.settings, settings, { sharedConfig:false, changeCursor:4, lastSyncAt:123, lastSyncSummary:"previous" });
+      instance.app = plugin.app;
+      instance.saveSettings = async () => { state.saves++; };
+      instance.showProgress = () => { state.progress++; };
+      instance.onStatus = (text:string) => state.status.push(text);
+      Object.assign(state, { saves:0, progress:0, status:[] });
+      return instance;
+    },
     changeKey:module.exports.changeVaultKey,
     run,
     sync: (manual = false, options = {}) => {
@@ -438,6 +455,163 @@ test("a stale preview stops the entire queue even if a large upload hit the conf
   assert.deepEqual(state.read, ["a.mp4"]);
 });
 
+test("old empty summaries disappear from history and the last sync card, including skip-only rows", () => {
+  const base: SyncRecord = {
+    startedAt: 20, durationMs: 500, manual: false, pass: "both", vault: "demo", result: "success",
+    summary: "demo：上传 0，下载 0，未改动 185，跳过超大文件 1 个",
+    files: [{ action: "skip", bytes: 9000000, path: "heavy.md" }],
+  };
+  const silent = [base, { ...base, manual: true, summary: "demo: uploaded 0, downloaded 0, unchanged 32" }];
+  const visible = [
+    { ...base, startedAt: 19, summary: "demo：上传 0，下载 0，未改动 185，删除 1" },
+    { ...base, startedAt: 18, files: [], summary: "demo: uploaded 1, downloaded 0, unchanged 3" },
+    { ...base, startedAt: 17, summary: "", result: "failed" },
+    { ...base, startedAt: 16, summary: "", result: "cancelled" },
+  ];
+  assert.deepEqual(loadSyncHistory([...silent, ...visible], 20, base.summary),
+    { syncLog: visible, lastSyncAt: 19, lastSyncSummary: visible[0].summary });
+  assert.deepEqual(loadSyncHistory(silent, 20, base.summary), { syncLog: [], lastSyncAt: null, lastSyncSummary: "" });
+});
+
+test("idle checks, including the first oversized skip, never start a sync, show progress or persist a record", async () => {
+  const { state, main } = await fixture();
+  const file = state.set("note.md", "one");
+  await state.track("note.md", "one");
+  state.set("heavy.md", "ignored").stat.size = 32 * 1024 * 1024;
+  const app = main();
+  const check = state.client.changes;
+  state.client.changes = (...args: unknown[]) => {
+    assert.equal(app.isBusy(), true);
+    assert.equal(app.isSyncing(), false);
+    assert.equal(app.settings.lastSyncAt, 123);
+    return check(...args);
+  };
+  await app.syncNow(false);
+  await app.syncNow(false);
+  assert.equal(state.saves, 0);
+  assert.deepEqual(state.calls, ["changes", "changes"]);
+  assert.deepEqual(state.notices, []);
+  assert.equal(state.progress, 0);
+  file.stat.mtime++;
+  await app.syncNow(true);
+  assert.equal(state.saves, 1);
+  assert.deepEqual(state.notices, ["没有需要同步的改动。"]);
+  assert.deepEqual(state.status, []);
+  assert.equal(app.settings.lastSyncAt, 123);
+  assert.equal(app.settings.lastSyncSummary, "previous");
+  assert.deepEqual(app.settings.syncLog, []);
+  assert.deepEqual(state.applied, []);
+  assert.equal(app.isBusy(), false);
+});
+
+test("a reverted single-note edit needs no network request and never hides a same-size edit", async () => {
+  const { state, data, main } = await fixture();
+  const file = state.set("note.md", "one");
+  await state.track("note.md", "one");
+  const app = main();
+  file.stat.mtime++;
+  app.dirtyPaths.add(file.path);
+  await app.runBoundSync(false, "sync", file.path);
+  assert.equal(app.dirtyPaths.has(file.path), false);
+  assert.deepEqual(state.calls, []);
+  assert.deepEqual(app.settings.syncLog, []);
+  assert.equal(app.settings.lastSyncAt, 123);
+  assert.equal(app.settings.index[state.remote[0].fileId].mtime, file.stat.mtime);
+  data.set(file.path, Buffer.from("two"));
+  state.client.urlList = () => ({ downloads: state.remote, missing: [] });
+  await app.runBoundSync(false, "sync", file.path);
+  assert.equal(state.applied[0].label, file.path);
+  assert.equal(app.settings.syncLog.length, 1);
+  assert.equal(app.settings.syncLog[0].result, "success");
+});
+
+test("an acknowledged cursor and a confirmed empty preview advance state without overwriting sync history", async () => {
+  const { state, main } = await fixture();
+  state.set("note.md", "one");
+  await state.track("note.md", "one");
+  const app = main();
+  const check = state.client.changes;
+  state.client.changes = (...args: unknown[]) => ({
+    ...check(...args), cursor: 5, changes: [{ ...state.remote[0], op: "upsert", seq: 5 }],
+  });
+  await app.syncNow(false);
+  assert.equal(app.settings.changeCursor, 5);
+  assert.equal(state.saves, 1);
+  app.settings.pendingPreview = true;
+  state.client.changes = () => ({ since: 5, cursor: 5, changes: [], more: false });
+  await app.previewSync();
+  assert.equal(app.settings.pendingPreview, false);
+  assert.equal(state.saves, 2);
+  assert.deepEqual(app.settings.syncLog, []);
+  assert.equal(app.settings.lastSyncAt, 123);
+  assert.equal(app.settings.lastSyncSummary, "previous");
+});
+
+test("binary-only uploads and remote-only deletions are real syncs, even with no text details", async () => {
+  const { state, main } = await fixture();
+  state.set("image.png", "content");
+  state.set("keep.md", "keep");
+  await state.track("keep.md", "keep");
+  const app = main();
+  await app.syncNow(false);
+  const id = state.applied[0].fileId;
+  assert.match(app.settings.syncLog[0].summary, /上传 1/);
+  assert.deepEqual(app.settings.syncLog[0].files, []);
+  const check = state.client.changes;
+  state.client.changes = (...args: unknown[]) => ({
+    ...check(...args), cursor: 5, changes: [{ op: "delete", fileId: id, seq: 5 }],
+  });
+  await app.syncNow(false);
+  assert.equal(app.settings.syncLog.length, 2);
+  assert.match(app.settings.syncLog[0].summary, /删除 1/);
+  assert.deepEqual(app.settings.syncLog[0].files, []);
+  assert.equal(state.applied.at(-1), "deleted image.png");
+});
+
+test("remote updates which are excluded or pending a manual pull do not start a sync", async () => {
+  for (const pushOnly of [false, true]) {
+    const { state, main } = await fixture();
+    const app = main();
+    const path = "archive.md";
+    if (pushOnly) app.settings.syncMode = "push_only";
+    else app.settings.excludePatterns = [path];
+    const remote = {
+      fileId: await plainFileId("demo", path), rev: 2, contentMac: "new", encoding: "plain", size: 3,
+      pathCipher: { v: 0, raw: Buffer.from(path).toString("base64") },
+    };
+    const check = state.client.changes;
+    state.client.changes = (...args: unknown[]) => ({
+      ...check(...args), cursor: 5, changes: [{ ...remote, op: "upsert", seq: 5 }],
+    });
+    state.client.urlList = () => ({ downloads: [remote], missing: [] });
+    await app.syncNow(false);
+    assert.equal(app.settings.pendingPullCount, pushOnly ? 1 : 0);
+    assert.equal(app.settings.changeCursor, pushOnly ? 4 : 5);
+    assert.equal(state.notices.length, pushOnly ? 1 : 0);
+    assert.deepEqual(state.status, []);
+    assert.equal(state.progress, 0);
+    assert.deepEqual(app.settings.syncLog, []);
+    assert.equal(app.settings.lastSyncAt, 123);
+  }
+});
+
+test("aborting an idle check leaves no phantom cancelled sync or stale metadata", async () => {
+  const { state, main } = await fixture();
+  const app = main();
+  const check = state.client.changes;
+  state.client.changes = (...args: unknown[]) => {
+    app.cancelSync();
+    return { ...check(...args), cursor: 6 };
+  };
+  assert.equal(await app.syncNow(false), false);
+  assert.equal(app.settings.changeCursor, 4);
+  assert.equal(app.settings.lastSyncAt, 123);
+  assert.deepEqual(app.settings.syncLog, []);
+  assert.deepEqual(state.status, []);
+  assert.equal(state.saves, 0);
+  assert.equal(app.isBusy(), false);
+});
+
 test("an unchanged automatic pass makes one request even with a cold cache, and never posts unchanged limits", async () => {
   const {state, settings, sync} = await fixture();
   state.set("hello.md","hello");
@@ -458,25 +632,39 @@ test("an unchanged automatic pass makes one request even with a cold cache, and 
   assert.deepEqual(state.applied, ["policy"]);
   state.calls.length=0;
   await sync(true);
+  assert.deepEqual(state.calls, ["changes"]);
+  assert.equal(state.run.checkedOnly, true);
+  state.set("manual.md", "new text");
+  await sync(true);
   assert.ok(state.calls.includes("history-flush"));
   assert.ok(!state.calls.includes("policy"));
 });
 
-test("empty change logs never hide local edits, deletes, configuration changes or due history", async () => {
+test("overdue history waits for a real sync and an expired patch only changes the next upload format", async () => {
   const {state,settings,sync,data}=await fixture();
   const file=state.set("note.md","hello");
   await state.track("note.md","hello");
   settings.changeCursor=4;
-  await sync();
-  state.flush=[Object.keys(settings.index)[0]];
+  const id=Object.keys(settings.index)[0];
+  state.policy.deltaAgeMs=100;
+  state.heads={ [id]: {baseMac:settings.index[id].contentMac, edits:2, startedAt:1, bytes:35} };
+  state.flush=[id];
   state.client.putCheckpoint=async()=>{state.calls.push("checkpoint");};
   await sync();
+  assert.deepEqual(state.applied,[]);
+  assert.deepEqual(state.calls,["changes"]);
+  assert.equal(state.run.checkedOnly,true);
+  state.set("other.md","new");
+  await sync();
   assert.ok(state.calls.includes("checkpoint"));
+  assert.deepEqual(state.applied.map((r:any)=>r.label),["other.md"]);
   state.flush=[];
   data.set("note.md",Buffer.from("world"));
   file.stat.mtime++;
   await sync();
-  assert.equal(state.applied[0].label,"note.md");
+  assert.equal(state.applied[1].label,"note.md");
+  assert.equal(state.applied[1].commit.compact,true);
+  assert.equal(state.applied[1].commit.liveDelta,undefined);
   state.local.length=0;
   await assert.rejects(sync(), {name:"UnsafeSyncError"});
   state.requireEncryption=true;
@@ -538,9 +726,12 @@ test("an idle check retains a real metadata change even if the content is identi
   file.stat.mtime=12;
   await sync();
   assert.equal(Object.values(settings.index)[0].mtime,12);
-  assert.ok(!state.run.checkedOnly);
+  assert.equal(state.run.checkedOnly,true);
+  assert.equal(state.run.needsSave,true);
+  assert.equal(Object.values(settings.index)[0].syncedAt,1);
   await sync();
   assert.equal(state.run.checkedOnly,true);
+  assert.ok(!state.run.needsSave);
 });
 
 test("an ordinary sync cannot turn pending plaintext into ciphertext even after preview",async()=>{

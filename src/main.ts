@@ -1,6 +1,6 @@
 import { EditQueue } from "./activity";
 import { openTimeMachine, openDuplicates } from "./time-machine";
-import { loadSyncLog, prependSyncRecord, type SyncRecord } from "./sync-log";
+import { loadSyncHistory, prependSyncRecord, type SyncRecord } from "./sync-log";
 import { MarkdownView, Notice, Plugin, TFile, type ObsidianProtocolData } from "obsidian";
 import { clampAutoVersionLimit } from "../shared/src/history";
 import { UnsafeSyncError, SyncCancelledError, type SyncRun } from "./cancel";
@@ -186,7 +186,6 @@ export default class InkwellPlugin extends Plugin {
   private tooltipTimer: number | null = null;
   private pendingLogin: { host: string; state: string; expiresAt: number } | null = null;
   onAccountFilled?: (accountId: string) => void;
-  onSyncMeta?: () => void;
 
   async onload(): Promise<void> {
     await this.loadSettings();
@@ -309,14 +308,14 @@ export default class InkwellPlugin extends Plugin {
       if (!this.settings.autoSync || !this.edits.isIdle()) return;
       this.edits.touch();
       this.reschedule();
-      if (!this.syncing) void this.syncNow(false);
+      if (!this.isBusy()) void this.syncNow(false);
     });
     this.registerDomEvent(window, "online", () => {
       if (!this.settings.autoSync) return;
       this.edits.touch();
       this.reschedule();
       this.reconnect = true;
-      if (!this.syncing) this.followQueued();
+      if (!this.isBusy()) this.followQueued();
     });
     this.registerInterval(window.setInterval(() => this.decorateExplorer(), 1500));
     this.app.workspace.onLayoutReady(() => this.decorateExplorer());
@@ -381,7 +380,7 @@ export default class InkwellPlugin extends Plugin {
       const box = sealLocal(secretKey);
       if (box.v === 1) this.legacyKeyBox = box;
     }
-    this.settings.syncLog = loadSyncLog(rest.syncLog);
+    Object.assign(this.settings, loadSyncHistory(rest.syncLog, this.settings.lastSyncAt, this.settings.lastSyncSummary));
     if (!hadAutoSync) this.settings.autoSync = true;
     if (!hadAutoSyncSeconds) {
       const seconds = legacyDebounce > 0 ? legacyDebounce : legacyInterval * 60;
@@ -692,14 +691,14 @@ export default class InkwellPlugin extends Plugin {
   }
 
   async lockVaultKey() {
-    if (this.syncing) throw Error(t("syncBusy"));
+    if (this.isBusy()) throw Error(t("syncBusy"));
     this.forgetVaultKey();
     await this.saveSettings();
     this.refreshLiveStatus();
   }
 
   async manageVaultKey(state: EncryptionState, action: KeyAction, password: string) {
-    if (this.syncing) throw Error(t("syncBusy"));
+    if (this.isBusy()) throw Error(t("syncBusy"));
     if (!hasActiveBinding(this.settings) || state.id !== this.settings.boundVaultId) throw Error(t("needBind"));
     this.syncing = true;
     const run = this.beginSyncRun();
@@ -775,7 +774,7 @@ export default class InkwellPlugin extends Plugin {
   isUnsavedPath(path: string) { return this.edits.unsaved(path); }
 
   private canSyncEdit(): boolean {
-    return this.settings.autoSync && (!this.settings.encryptNotes || !!this.settings.secretKey) && !this.settings.pendingPreview && !this.syncing &&
+    return this.settings.autoSync && (!this.settings.encryptNotes || !!this.settings.secretKey) && !this.settings.pendingPreview && !this.isBusy() &&
       navigator.onLine !== false && hasActiveBinding(this.settings);
   }
 
@@ -865,6 +864,12 @@ export default class InkwellPlugin extends Plugin {
     return this.syncing;
   }
 
+  // Checking the cursor and local files must be cancellable and serialized,
+  // without making the status bar or settings show a transfer in progress.
+  isBusy(): boolean {
+    return this.syncing || this.syncAbort !== null;
+  }
+
   isCancelling(): boolean {
     return this.syncing && this.cancelRequested;
   }
@@ -875,14 +880,16 @@ export default class InkwellPlugin extends Plugin {
    * cannot keep uploading to, or saving state for, the previous vault.
    */
   cancelSync(): void {
-    if (!this.syncing) return;
+    if (!this.isBusy()) return;
     this.syncEpoch += 1;
     this.syncAbort?.abort();
     this.cancelRequested = true;
     this.pending = false;
     this.pendingPull = false;
-    this.hideProgress();
-    this.setStatus(t("cancellingSync"), "settings");
+    if (this.syncing) {
+      this.hideProgress();
+      this.setStatus(t("cancellingSync"), "settings");
+    }
   }
 
   private beginSyncRun(): SyncRun {
@@ -1068,7 +1075,7 @@ export default class InkwellPlugin extends Plugin {
   }
 
   async previewSync(): Promise<boolean> {
-    if (this.syncing) { new Notice(t("syncing")); return false; }
+    if (this.isBusy()) { new Notice(t("syncBusy")); return false; }
     return this.runBoundSync(true, "sync", undefined, true);
   }
 
@@ -1082,11 +1089,11 @@ export default class InkwellPlugin extends Plugin {
 
   private async runBoundSync(manual: boolean, intent: "sync" | "pull", targetPath?: string, preview = false): Promise<boolean> {
     if (!manual && (this.settings.pendingPreview || !this.settings.autoSync || navigator.onLine === false)) return false;
-    if (this.syncing) {
+    if (this.isBusy()) {
       if (manual) {
         this.pending = true;
         this.pendingPull = intent === "pull";
-        new Notice(t("syncing"));
+        if (this.syncing) new Notice(t("syncing"));
       }
       return false;
     }
@@ -1107,57 +1114,61 @@ export default class InkwellPlugin extends Plugin {
       return false;
     }
     const startedAt = Date.now();
-    const previousSync = this.settings.lastSyncAt;
     const vault = this.settings.boundVault;
-    this.settings.lastSyncAt = startedAt;
-    this.lastSyncErrorText = null;
-    this.onSyncMeta?.();
-    this.syncing = true;
     const run = this.beginSyncRun();
     run.targetPath = targetPath;
     run.preview = preview || this.settings.pendingPreview;
-    this.setStatus(intent === "pull" ? t("pullingNow") : t("syncingNow"));
+    run.onTransfer = () => {
+      this.syncing = true;
+      this.lastSyncErrorText = null;
+      this.setStatus(intent === "pull" ? t("pullingNow") : t("syncingNow"));
+      this.onProgress?.();
+    };
     const pass = intent === "pull" ? passForPull(this.settings.syncMode) : passForSync(this.settings.syncMode);
     const pendingBefore = this.settings.pendingPullCount;
     const record = (result: SyncRecord["result"], summary = "") => {
+      this.settings.lastSyncAt = startedAt;
       this.settings.syncLog = prependSyncRecord(this.settings.syncLog, {
         startedAt, durationMs: Math.max(0, Date.now() - startedAt), vault, manual, pass, result, summary, files: run.files,
       });
     };
     try {
       const summary = await pushVault(this, manual ? "manual" : "auto", pass, run);
-      if (run.checkedOnly && !this.isRunCancelled(run)) {
-        // An empty poll is not a file sync. Keep the last meaningful summary
-        // and avoid rewriting the local index and sync log on each timer tick.
-        this.settings.lastSyncAt = previousSync;
-        this.onSyncMeta?.();
-        this.setStatus(this.settings.lastSyncSummary || t("notSynced"), "settings");
-        return true;
+      if (this.isRunCancelled(run)) throw new SyncCancelledError();
+      if (run.preview && this.settings.pendingPreview) {
+        this.settings.pendingPreview = false;
+        run.needsSave = true;
       }
-      if (run.preview && !this.isRunCancelled(run)) this.settings.pendingPreview = false;
-      // Persist the completed run with its index in the same settings write.
-      const previous = this.settings.syncLog;
-      record("success", summary);
-      try {
-        await this.saveSettings();
-      } catch (error) {
-        this.settings.syncLog = previous;
-        throw error;
-      }
-      this.lastSyncErrorText = null;
-      this.setStatus(summary, "settings");
-      if (manual) new Notice(summary);
-      if (shouldNoticePendingPull({
+      const notifyPull = shouldNoticePendingPull({
         pass,
         before: pendingBefore,
         after: this.settings.pendingPullCount,
         manual,
-      })) {
+      });
+      if (run.checkedOnly) {
+        if (run.needsSave) await this.saveSettings();
+        if (manual && !notifyPull && !run.preview) new Notice(t("noChanges"));
+      } else {
+        // Persist the completed run with its index in the same settings write.
+        const previous = this.settings.syncLog;
+        record("success", summary);
+        try {
+          await this.saveSettings();
+        } catch (error) {
+          this.settings.syncLog = previous;
+          throw error;
+        }
+        this.lastSyncErrorText = null;
+        this.setStatus(summary, "settings");
+        if (manual) new Notice(summary);
+      }
+      if (notifyPull) {
         new Notice(t("pendingPullNotice", { n: this.settings.pendingPullCount }), 10000);
       }
       return true;
     } catch (error) {
       const cancelled = error instanceof SyncCancelledError || this.isRunCancelled(run);
+      if (cancelled && !this.syncing) return false;
       if (error instanceof UnsafeSyncError && !cancelled) this.settings.pendingPreview = true;
       // Do not persist raw request errors (they can include signed URLs).
       record(cancelled ? "cancelled" : "failed");
@@ -1191,11 +1202,14 @@ export default class InkwellPlugin extends Plugin {
       return false;
     } finally {
       this.endSyncRun(run);
-      this.hideProgress();
-      this.cancelRequested = false;
+      const refresh = this.syncing || !run.checkedOnly || run.needsSave || this.lastSyncErrorText;
       this.syncing = false;
-      this.onProgress?.();
-      this.refreshLiveStatus();
+      if (this.progressText !== null) this.hideProgress();
+      this.cancelRequested = false;
+      if (refresh) {
+        this.onProgress?.();
+        this.refreshLiveStatus();
+      }
       this.followQueued();
     }
   }
@@ -1227,7 +1241,7 @@ export default class InkwellPlugin extends Plugin {
   }
 
   async restoreNow(remote: { id: string; name: string }, mode: RestoreMode, folder = "", password = ""): Promise<void> {
-    if (this.syncing) {
+    if (this.isBusy()) {
       new Notice(t("syncBusy"));
       return;
     }

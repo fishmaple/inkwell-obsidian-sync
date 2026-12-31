@@ -239,7 +239,44 @@ interface CheckpointRun {
 }
 
 let activeCheckpointRun: CheckpointRun | null = null;
-const skippedLocal = new WeakMap<InkwellPlugin, string>();
+
+function checkedOnly(plugin: InkwellPlugin, run?: SyncRun) {
+  if (run) run.checkedOnly = true;
+  return plugin.settings.lastSyncSummary;
+}
+
+// Editor events also fire for undo and saves without a content change. A
+// single-file timer only needs to send a local edit. The vault check still
+// discovers remote changes independently, including remote deletes.
+async function unchangedEdit(plugin: InkwellPlugin, path: string, run: SyncRun): Promise<boolean> {
+  const { settings, app: { vault } } = plugin;
+  const file = vault.getAbstractFileByPath(path);
+  // A save can have the same size and mtime as a previous verification.
+  plugin.verifiedFiles.delete(path);
+  if (!(file instanceof TFile) || !shouldSync(plugin, path) || plugin.isEditingPath(path) ||
+      file.stat.size > fileLimit(plugin)) return true;
+  const entry = Object.values(settings.index).find(item => item.path === path);
+  const { size, mtime } = file.stat;
+  if (!entry?.rev || entry.pathDirty || size !== entry.size ||
+      entry.encoding !== (settings.encryptNotes ? "e2ee" : "plain")) return false;
+  const mark = { mac: "", at: Date.now(), size, mtime };
+  plugin.verifiedFiles.set(path, mark);
+  const keys = settings.encryptNotes ? await deriveKeys(requireSecret(settings.secretKey)) : null;
+  const bytes = new Uint8Array(await vault.readBinary(file));
+  const mac = keys ? await contentMac(keys.idKey, bytes) : await plainMac(bytes);
+  throwIfCancelled(run);
+  if (plugin.isEditingPath(path)) return true;
+  if (plugin.verifiedFiles.get(path) !== mark || file !== vault.getAbstractFileByPath(path) ||
+      file.stat.mtime !== mtime || file.stat.size !== size ||
+      entry.pathDirty || bytes.length !== size || mac !== entry.contentMac) return false;
+  if (entry.mtime !== mtime) {
+    entry.mtime = mtime;
+    run.needsSave = true;
+  }
+  mark.mac = mac;
+  plugin.markClean(path);
+  return true;
+}
 
 export async function pushVault(
   plugin: InkwellPlugin,
@@ -247,6 +284,10 @@ export async function pushVault(
   pass: SyncPass = "both",
   run?: SyncRun,
 ): Promise<string> {
+  throwIfCancelled(run);
+  if (trigger === "auto" && run?.targetPath && !run.preview && await unchangedEdit(plugin, run.targetPath, run)) {
+    return checkedOnly(plugin, run);
+  }
   const ready = await openBoundClient(plugin, trigger, run);
   activeCheckpointRun = { plugin, counts: emptyCheckpointCounts(), tried: new Set() };
   try {
@@ -264,7 +305,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const editing = (path: string) => (automatic ? plugin.isEditingPath(path) : plugin.isUnsavedPath?.(path));
   const excluded = run?.preview ? ([] as string[]) : undefined;
   const files = await collectLocalFiles(plugin, target, excluded);
-  if (target && (!files.length || editing(target))) return plugin.settings.lastSyncSummary;
+  if (target && (!files.length || editing(target))) return checkedOnly(plugin, run);
   const index = { ...plugin.settings.index };
   const ids = indexPaths(index);
   const stats = new Map(files.map((file) => [file.path, file]));
@@ -323,7 +364,6 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   let downloaded = 0;
   let unchanged = 0;
   let metadataChanged = false;
-  const localOnly: string[] = [];
   let removed = 0;
   let pendingPull = 0;
   let deferCursor = !!target;
@@ -376,9 +416,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     }
     if (file.size > limit) {
       if (!index[fileId] && !remote.has(fileId)) {
-        // Nothing remote to defer. Remember a new skip once without blocking
-        // the cursor for every other file in this vault.
-        localOnly.push(JSON.stringify([fileId, file.size, file.mtime]));
+        // No remote revision to defer. A skip alone is never a transfer.
         logFile(run?.files, "skip", file.path, file.size);
         skippedLarge.push(file.path);
       } else skip(file.path, file.size);
@@ -405,19 +443,10 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
       continue;
     }
     const head = ready.heads[fileId];
-    const due = !!(
-      policy &&
-      head &&
-      (Date.now() + ready.clockOffset - head.startedAt >= policy.deltaAgeMs ||
-        head.bytes >= policy.deltaBytes ||
-        head.edits >= policy.deltaEdits ||
-        file.size > policy.snapshotBytes)
-    );
     const verified = plugin.verifiedFiles.get(file.path);
     if (
       policy &&
       automatic &&
-      !due &&
       verified &&
       cached &&
       remoteFile &&
@@ -463,17 +492,17 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
       else downloads.push({ file: remoteFile, countMiss: true });
       continue;
     }
-    if (action.type === "unchanged" && !pathDirty && !due) {
-      if (!cached?.syncedAt || cached.mtime !== file.mtime || cached.size !== file.size) metadataChanged = true;
+    // An expired patch affects the next upload format (Bases.delta).
+    // It must not cause an unchanged note to be uploaded on a timer.
+    if (action.type === "unchanged" && !pathDirty) {
+      const rev = remoteRev(remoteFile ?? {}) || cached?.rev;
+      if (!cached?.syncedAt || cached.mtime !== file.mtime || cached.size !== file.size ||
+          cached.rev !== rev || cached.encoding !== encoding || cached.contentMac !== mac) {
+        metadataChanged = true;
+        index[fileId] = syncedEntry(file.path, file.mtime, file.size, mac, encoding, rev,
+          cached?.contentMac === mac ? cached.syncedAt : undefined);
+      }
       if (!head && canDelta(file.path)) await ready.bases.save(fileId, mac, plain);
-      index[fileId] = syncedEntry(
-        file.path,
-        file.mtime,
-        file.size,
-        mac,
-        encoding,
-        remoteRev(remoteFile ?? {}) || cached?.rev,
-      );
       unchanged++;
       continue;
     }
@@ -498,7 +527,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
       downloads.push({ file: remoteFile, countMiss: true });
       continue;
     }
-    if (action.type === "upload" || (action.type === "unchanged" && (pathDirty || due))) {
+    if (action.type === "upload" || (action.type === "unchanged" && pathDirty)) {
       if (plain.byteLength > fileLimit(plugin)) {
         skip(file.path, file.size);
         continue;
@@ -586,6 +615,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
       });
       if (action.type === "unchanged" || action.type === "delete-local") {
         delete index[fileId];
+        metadataChanged = true;
         continue;
       }
       if (action.type === "delete-remote") {
@@ -631,6 +661,8 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     for (const remoteFile of remote.values()) {
       throwIfCancelled(run);
       if (seen.has(remoteFile.fileId)) continue;
+      const known = index[remoteFile.fileId];
+      if (known && !shouldSync(plugin, known.path)) continue;
       if (remoteFile.size > limit) {
         skip(remoteFile.fileId, remoteFile.size);
         continue;
@@ -651,19 +683,25 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   const policyChanged = !target && policyKey !== plugin.settings.lastAppliedPolicy &&
     (!remoteLimits || (Object.keys(limits) as (keyof SyncLimits)[]).some(k => limits[k] !== remoteLimits[k]));
 
-  // Do not skip the local comparison: config files, offline edits and deletes
-  // can be absent from Obsidian's event stream. Empty polls do no further I/O.
-  const skips = localOnly.sort().join(",");
-  if (run && ready.poll && !deferCursor && !policyChanged && !pendingPull && !metadataChanged &&
-      skips === (skippedLocal.get(plugin) ?? "") &&
-      loaded.cursor === plugin.settings.changeCursor && ready.poll.page.changes.length === 0 &&
-      !ready.poll.flush.length && !Object.keys(plugin.settings.checkpointRetries ?? {}).length &&
-      !uploads.length && !downloads.length && !conflictJobs.length && !localDeletes.length && !remoteDeletes.length &&
-      !plugin.settings.pendingPullCount && unchanged + localOnly.length === files.length && unchanged === Object.keys(index).length) {
+  const hasFileWork = () => uploads.length + downloads.length + conflictJobs.length + localDeletes.length + remoteDeletes.length > 0;
+  const finishCheck = (unresolved: number) => {
+    const settings = plugin.settings;
+    const cursor = !deferCursor && loaded.cursor !== null ? loaded.cursor : settings.changeCursor;
+    const pending = target ? settings.pendingPullCount : pass === "push" ? pendingPull : pass === "pull" ? unresolved : 0;
+    if (run && (metadataChanged || policyChanged || cursor !== settings.changeCursor ||
+        pending !== settings.pendingPullCount)) run.needsSave = true;
+    if (metadataChanged || hasFileWork()) settings.index = index;
+    settings.changeCursor = cursor;
+    settings.pendingPullCount = pending;
+  };
+  // Check the actual queues, not counts of scanned, oversized or deferred
+  // files. A cursor acknowledgement or mtime correction isn't a sync.
+  if (!hasFileWork() && !run?.preview && !policyChanged) {
     throwIfCancelled(run);
-    plugin.settings.lastAppliedPolicy = policyKey;
-    run.checkedOnly = true;
-    return plugin.settings.lastSyncSummary;
+    if (!target) plugin.settings.lastAppliedPolicy = policyKey;
+    if (pass === "push" && pendingPull) deferCursor = true;
+    finishCheck(0);
+    return checkedOnly(plugin, run);
   }
 
   const replacing = uploads.filter((u) => u.remote && u.remote.contentMac !== u.mac);
@@ -765,6 +803,16 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     throwIfCancelled(run);
     plugin.settings.lastAppliedPolicy = policyKey;
   }
+  // A remote-only change may still resolve to an excluded path. Delay
+  // reporting a download until its name has passed the local rules.
+  let started = false;
+  const startTransfer = () => {
+    throwIfCancelled(run);
+    if (started) return;
+    started = true;
+    run?.onTransfer?.();
+  };
+  if (uploads.length || localDeletes.length || remoteDeletes.length || conflictJobs.length) startTransfer();
   total = unchanged + localDeletes.length + remoteDeletes.length + uploads.length + downloads.length;
   const checkLocal = async (path: string, expected: string | null) => {
     throwIfCancelled(run);
@@ -839,6 +887,7 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
           index,
           enqueue,
           before.get(id),
+          startTransfer,
           async (known, path) => {
             throwIfCancelled(run);
             if (destinations.has(id) && destinations.get(id) !== path) throw changed(path);
@@ -851,8 +900,8 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
         if (saved) {
           downloaded++;
           logFile(run?.files, "download", index[id].path, item.file.size);
+          plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
         } else if (item.countMiss) unchanged++;
-        plugin.showProgress(t("syncProgress", { done: progressCounts(), total }));
       } catch (error) {
         logFile(run?.files, "failed", index[id]?.path ?? "", item.file.size);
         throw error;
@@ -1089,19 +1138,23 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
   if (pass === "push" && pendingPull > 0) deferCursor = true;
 
   throwIfCancelled(run);
-  if (!target) await flushDueCheckpoints(plugin, ready, index);
+  // Keep history work queued until the next real vault transfer.
+  const changedFiles = uploaded + downloaded + removed + resolved + unresolved;
+  if (!target && changedFiles) await flushDueCheckpoints(plugin, ready, index);
   throwIfCancelled(run);
 
-  plugin.settings.index = index;
-  if (tailFailure) throw tailFailure;
-  if (!deferCursor && loaded.cursor !== null) plugin.settings.changeCursor = loaded.cursor;
-  if (!target) plugin.settings.pendingPullCount = pass === "push" ? pendingPull : pass === "pull" ? unresolved : 0;
-  if (!target) skippedLocal.set(plugin, skips);
+  if (tailFailure) {
+    plugin.settings.index = index;
+    throw tailFailure;
+  }
+  finishCheck(unresolved);
+  const flushCounts = activeCheckpointRun?.counts ?? emptyCheckpointCounts();
+  if (flushCounts.failed > 0) new Notice(t("historyFlushFailed", { n: flushCounts.failed }));
+  if (!changedFiles) return checkedOnly(plugin, run);
   const large = skippedLarge.length ? t("large", { n: skippedLarge.length }) : "";
   const deleted = removed ? t("deleted", { n: removed }) : "";
   const resolvedNote = resolved ? t("conflictsResolved", { n: resolved }) : "";
   const leftNote = unresolved ? t("conflictsLeft", { n: unresolved }) : "";
-  const flushCounts = activeCheckpointRun?.counts ?? emptyCheckpointCounts();
   const flushNote = checkpointCountsMatter(flushCounts) ? t("historyFlushSummary", { ...flushCounts }) : "";
   const pullNote = pass === "push" && pendingPull > 0 ? t("pendingPullSummary", { n: pendingPull }) : "";
   plugin.settings.lastSyncSummary = t("summary", {
@@ -1111,7 +1164,6 @@ async function runVaultSync(plugin: InkwellPlugin, ready: ReadyClient, pass: Syn
     unchanged,
     large: `${deleted}${large}${resolvedNote}${leftNote}${flushNote}${pullNote}`,
   });
-  if (flushCounts.failed > 0) new Notice(t("historyFlushFailed", { n: flushCounts.failed }));
   return plugin.settings.lastSyncSummary;
 }
 
@@ -1244,7 +1296,7 @@ export async function changeVaultKey(
       await putFile(destination,file.fileId,path,bytes,mac,enabling ? "e2ee" : "plain",file.mtime,item.rev,false,access.proof);
       // No plaintext snapshot or patch from before the conversion should survive.
       await ready.bases.forget(file.fileId);
-      plugin.showProgress(t("syncProgress",{done:++done,total:converting.length}));
+      plugin.showProgress(t(enabling ? "syncProgress" : "removingEncryption",{done:++done,total:converting.length}));
     }
   }
   check();
@@ -1586,7 +1638,7 @@ async function flushDueCheckpoints(
   await retryQueuedCheckpoints(plugin, ready, index);
   let due: { files?: { fileId: string }[] };
   try {
-    due = ready.poll
+    due = ready.poll && ready.syncTrigger === "auto"
       ? { files: ready.poll.flush.map(fileId => ({ fileId })) }
       : await ready.client.historyFlush(ready.vaultId, ready.syncTrigger);
   } catch (error) {
@@ -2040,6 +2092,7 @@ async function pullRemote(
   index: InkwellPlugin["settings"]["index"],
   enqueue: <T>(fn: () => Promise<T>) => Promise<T>,
   localMac: string | undefined,
+  startTransfer: () => void,
   guard: (known: string | undefined, path: string) => Promise<void>,
 ): Promise<boolean> {
   if (remoteFile.size > fileLimit(plugin)) return false;
@@ -2051,6 +2104,7 @@ async function pullRemote(
   }
   const path = await storedPath(plugin, ready, stored);
   if (!shouldSync(plugin, path)) return false;
+  startTransfer();
   const moveOnly =
     known &&
     known !== path &&
@@ -2466,7 +2520,7 @@ export async function openBoundClient(plugin: InkwellPlugin, syncTrigger: "auto"
   }
   const host = resolveSyncHost(plugin.settings.host);
   const client = new SyncClient(host, token, (seconds) => plugin.setStatus(t("retrying", { n: seconds })));
-  const poll = syncTrigger === "auto" && run && !run.preview && !run.targetPath
+  const poll = run && !run.preview && !run.targetPath
     ? await checkChanges(plugin, client, host, run) : undefined;
   const info = poll ? undefined : await client.encryption(vaultId);
   const tag = poll?.state.keyTag ?? info?.box?.guard;
